@@ -279,3 +279,78 @@ export function getPlantSuitabilityRange(
   byPlant.set(plant.id, summary);
   return summary;
 }
+
+export interface ClimateTwinRangeSummary {
+  /** 0 = ocean, 1 = other land, 2 = close twin (same Köppen + ±1 USDA half-zone), 3 = exact twin */
+  grid: Uint8Array;
+  exactPct: number;
+  closePct: number;
+}
+
+const twinRangeCache = new WeakMap<ClimateAtlasDataset, Map<string, ClimateTwinRangeSummary>>();
+
+/**
+ * Computes a cached global Climate Twin intersection grid (Köppen ∩ USDA Hardiness)
+ * highlighting regions worldwide that share a pinned city's exact climate AND winter hardiness.
+ */
+export function getLocationClimateTwinRange(
+  dataset: ClimateAtlasDataset,
+  koppenId: number,
+  usdaId: number
+): ClimateTwinRangeSummary {
+  let byKey = twinRangeCache.get(dataset);
+  if (!byKey) {
+    byKey = new Map();
+    twinRangeCache.set(dataset, byKey);
+  }
+  const key = `${koppenId}:${usdaId}`;
+  const cached = byKey.get(key);
+  if (cached) return cached;
+
+  const grid = new Uint8Array(GRID_W * GRID_H);
+  const { koppenVisual, usdaVisual, koppenGrid, usdaGrid } = dataset;
+
+  let exactW = 0;
+  let closeW = 0;
+  let totalW = 0;
+
+  for (let gy = 0; gy < GRID_H; gy++) {
+    const lat = 90 - (gy + 0.5) / 4;
+    const latWeight = Math.cos((lat * Math.PI) / 180);
+    const rowOff = gy * GRID_W;
+
+    for (let gx = 0; gx < GRID_W; gx++) {
+      const idx = rowOff + gx;
+      const kVis = koppenVisual[idx];
+      const uVis = usdaVisual[idx];
+      if (kVis !== 0 && uVis !== 0) {
+        if (kVis === koppenId && uVis === usdaId) {
+          grid[idx] = 3;
+        } else if (kVis === koppenId && Math.abs(uVis - usdaId) === 1) {
+          grid[idx] = 2;
+        } else {
+          grid[idx] = 1;
+        }
+      }
+
+      const kExact = koppenGrid[idx];
+      const uExact = usdaGrid[idx];
+      if (kExact === 0 || uExact === 0) continue;
+      totalW += latWeight;
+      if (kExact === koppenId && uExact === usdaId) {
+        exactW += latWeight;
+      } else if (kExact === koppenId && Math.abs(uExact - usdaId) === 1) {
+        closeW += latWeight;
+      }
+    }
+  }
+
+  const denom = totalW || 1;
+  const summary: ClimateTwinRangeSummary = {
+    grid,
+    exactPct: (exactW / denom) * 100,
+    closePct: (closeW / denom) * 100,
+  };
+  byKey.set(key, summary);
+  return summary;
+}

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
 import {
   X,
   Crosshair,
@@ -18,6 +18,7 @@ import {
   Loader2,
   Globe2,
   Heart,
+  GitBranch,
 } from 'lucide-react';
 import { KOPPEN_BY_CODE, KOPPEN_BY_ID, KOPPEN_GROUPS } from '../data/koppenZones';
 import { ENCYCLOPEDIA_GROUPS } from '../data/floraCatalog';
@@ -29,7 +30,6 @@ import type {
 } from '../services/globalFloraApi';
 import {
   evaluatePlantAtLocation,
-  findPlantsForZone,
   getPlantSuitabilityRange,
 } from '../services/plantCompatibilityService';
 import type {
@@ -49,16 +49,18 @@ interface InspectorPanelProps {
   pinnedLocation: ClimatePointData | null;
   focusedZoneId: number | null;
   activeLocationFilter: LocationClimateFilter | null;
+  browsingTaxonKey: string | null;
   layerMode: ClimateLayerMode;
   tempUnit: TemperatureUnit;
   coverage: CoverageStats;
-  onSelectPlant: (plantId: string | null) => void;
   onToggleSavePlant: (plant: PlantProfile) => void;
   onClearPlant: () => void;
   onLocatePlantOrigin: (plant: PlantProfile) => void;
   onCloseLocation: () => void;
   onHighlightZoneGlobally: (mode: ClimateLayerMode, zoneId: number) => void;
   onFilterPlantsForLocation: (location: ClimatePointData) => void;
+  onBrowsePlantsInZone: (mode: ClimateLayerMode, zoneId: number) => void;
+  onBrowseTaxonRelatives: (scientificName: string, rank: 'family' | 'genus') => void;
   onClearZoneFocus: () => void;
 }
 
@@ -132,22 +134,20 @@ export function InspectorPanel({
   pinnedLocation,
   focusedZoneId,
   activeLocationFilter,
+  browsingTaxonKey,
   layerMode,
   tempUnit,
   coverage,
-  onSelectPlant,
   onToggleSavePlant,
   onClearPlant,
   onLocatePlantOrigin,
   onCloseLocation,
   onHighlightZoneGlobally,
   onFilterPlantsForLocation,
+  onBrowsePlantsInZone,
+  onBrowseTaxonRelatives,
   onClearZoneFocus,
 }: InspectorPanelProps) {
-  const zoneSignaturePlants = useMemo(() => {
-    if (focusedZoneId === null) return [];
-    return findPlantsForZone(layerMode, focusedZoneId);
-  }, [focusedZoneId, layerMode]);
 
   // =========================================================================
   // Mode 0: Hydrating a Live Plant from GBIF + iNaturalist + Wikipedia
@@ -212,6 +212,10 @@ export function InspectorPanel({
         ? evaluatePlantAtLocation(selectedPlant, pinnedLocation)
         : null;
     const groupMeta = ENCYCLOPEDIA_GROUPS.find((g) => g.id === selectedPlant.encyclopediaGroup);
+    const familyName = selectedPlant.taxonomy?.family;
+    const rawGenus =
+      selectedPlant.taxonomy?.genus ?? selectedPlant.scientificName.trim().split(/\s+/)[0];
+    const genusName = rawGenus && /^[A-Z][a-z-]+$/.test(rawGenus) ? rawGenus : undefined;
 
     return (
       <aside
@@ -229,8 +233,8 @@ export function InspectorPanel({
               />
               <span>
                 {selectedPlant.source === 'global-api'
-                  ? selectedPlant.taxonomy?.family
-                    ? `Plantae · ${selectedPlant.taxonomy.family}`
+                  ? familyName
+                    ? `Plantae · ${familyName}`
                     : 'Global Plantae Index'
                   : `${groupMeta?.label ?? 'Flora'} · ${selectedPlant.biome}`}
               </span>
@@ -254,6 +258,42 @@ export function InspectorPanel({
                   : `Native to ${selectedPlant.nativeOriginLabel}`}
               </span>
             </div>
+            {(familyName || genusName) && (
+              <div className="relatives-bar" aria-label="Browse related plant taxa">
+                <GitBranch size={11} className="relatives-bar__icon" aria-hidden="true" />
+                <span className="relatives-bar__label">Relatives:</span>
+                {familyName && (
+                  <button
+                    type="button"
+                    className="relative-taxon-chip"
+                    onClick={() => onBrowseTaxonRelatives(familyName, 'family')}
+                    disabled={browsingTaxonKey === `family:${familyName}`}
+                    title={`Browse all species in family ${familyName}`}
+                  >
+                    {browsingTaxonKey === `family:${familyName}` && (
+                      <Loader2 size={10} className="loader-spin" />
+                    )}
+                    <span>{familyName}</span>
+                    <span className="relative-taxon-chip__rank">Family</span>
+                  </button>
+                )}
+                {genusName && (
+                  <button
+                    type="button"
+                    className="relative-taxon-chip"
+                    onClick={() => onBrowseTaxonRelatives(genusName, 'genus')}
+                    disabled={browsingTaxonKey === `genus:${genusName}`}
+                    title={`Browse all species in genus ${genusName}`}
+                  >
+                    {browsingTaxonKey === `genus:${genusName}` && (
+                      <Loader2 size={10} className="loader-spin" />
+                    )}
+                    <em>{genusName}</em>
+                    <span className="relative-taxon-chip__rank">Genus</span>
+                  </button>
+                )}
+              </div>
+            )}
           </div>
           <div className="inspector-header__actions">
             <button
@@ -612,7 +652,7 @@ export function InspectorPanel({
               onClick={() => onHighlightZoneGlobally('koppen', koppen.id)}
             >
               <Crosshair size={12} />
-              Show climate twins
+              Show {koppen.code} zone
             </button>
           </div>
 
@@ -687,11 +727,19 @@ export function InspectorPanel({
             onClick={() => onFilterPlantsForLocation(pinnedLocation)}
           >
             <span className="location-filter-btn__left">
-              <Sprout size={15} />
-              <span>
-                {isFilteringThisLocation
-                  ? `Filtering plants for ${title}`
-                  : 'Filter plants that grow here'}
+              <Sprout size={15} className="location-filter-btn__icon" />
+              <span className="location-filter-btn__copy">
+                {isFilteringThisLocation ? (
+                  <>
+                    <strong>Filtering plants for {title}</strong>
+                    <span className="location-filter-btn__sub">&amp; showing climate twins</span>
+                  </>
+                ) : (
+                  <>
+                    <strong>Filter plants for {title}</strong>
+                    <span className="location-filter-btn__sub">&amp; show climate twins</span>
+                  </>
+                )}
               </span>
             </span>
             <span className="location-filter-btn__badge">
@@ -767,43 +815,30 @@ export function InspectorPanel({
             </div>
           </div>
 
-          {zoneSignaturePlants.length > 0 && (
-            <div className="inspector-section">
-              <div className="section-label-row">
-                <h3 className="section-label">Representative Flora ({zone.code})</h3>
-                <span className="mono-stat">{zoneSignaturePlants.length} species</span>
-              </div>
-              <div className="matched-plants-list">
-                {zoneSignaturePlants.slice(0, 10).map(({ plant, strength }) => (
-                  <button
-                    key={plant.id}
-                    type="button"
-                    className="matched-plant-row"
-                    onClick={() => onSelectPlant(plant.id)}
-                  >
-                    <span
-                      className="flora-swatch"
-                      style={{ backgroundColor: plant.accentColor }}
-                      aria-hidden="true"
-                    />
-                    <div className="matched-plant-row__info">
-                      <span className="matched-plant-row__name">{plant.commonName}</span>
-                      <span className="matched-plant-row__meta">
-                        <em>{plant.scientificName}</em>
-                      </span>
-                    </div>
-                    <span
-                      className={`verdict-pill verdict-pill--${
-                        strength === 'primary' ? 'thrives' : 'survives-with-care'
-                      }`}
-                    >
-                      {strength === 'primary' ? 'Ideal' : 'Adapts'}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
+          <div className="inspector-section">
+            <button
+              type="button"
+              id="browse-koppen-zone-plants-btn"
+              className="location-filter-btn"
+              onClick={() => onBrowsePlantsInZone('koppen', zone.id)}
+            >
+              <span className="location-filter-btn__left">
+                <Sprout size={15} className="location-filter-btn__icon" />
+                <span className="location-filter-btn__copy">
+                  <strong>Browse plants in {zone.code}</strong>
+                  <span className="location-filter-btn__sub">Open live global Flora catalog</span>
+                </span>
+              </span>
+              <span className="location-filter-btn__badge">
+                <span
+                  className="swatch-dot"
+                  style={{ backgroundColor: zone.color }}
+                  aria-hidden="true"
+                />
+                <span>{zone.code}</span>
+              </span>
+            </button>
+          </div>
 
           <div className="inspector-section">
             <h3 className="section-label">Representative Regions</h3>
@@ -818,7 +853,10 @@ export function InspectorPanel({
 
           <div className="inspector-footnote">
             <Sparkles size={13} />
-            <span>Click any plant to see its global range, or click the map to pin a site.</span>
+            <span>
+              Browse {zone.code} species in the Flora tab, or click the map to pin a city for both
+              Köppen and USDA hardiness filtering.
+            </span>
           </div>
         </aside>
       );
@@ -879,43 +917,30 @@ export function InspectorPanel({
           </div>
         </div>
 
-        {zoneSignaturePlants.length > 0 && (
-          <div className="inspector-section">
-            <div className="section-label-row">
-              <h3 className="section-label">Hardy Flora in Zone {usda.code}</h3>
-              <span className="mono-stat">{zoneSignaturePlants.length} species</span>
-            </div>
-            <div className="matched-plants-list">
-              {zoneSignaturePlants.slice(0, 10).map(({ plant, strength }) => (
-                <button
-                  key={plant.id}
-                  type="button"
-                  className="matched-plant-row"
-                  onClick={() => onSelectPlant(plant.id)}
-                >
-                  <span
-                    className="flora-swatch"
-                    style={{ backgroundColor: plant.accentColor }}
-                    aria-hidden="true"
-                  />
-                  <div className="matched-plant-row__info">
-                    <span className="matched-plant-row__name">{plant.commonName}</span>
-                    <span className="matched-plant-row__meta">
-                      <em>{plant.scientificName}</em>
-                    </span>
-                  </div>
-                  <span
-                    className={`verdict-pill verdict-pill--${
-                      strength === 'primary' ? 'thrives' : 'survives-with-care'
-                    }`}
-                  >
-                    {strength === 'primary' ? 'Hardy' : 'Sheltered'}
-                  </span>
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
+        <div className="inspector-section">
+          <button
+            type="button"
+            id="browse-usda-zone-plants-btn"
+            className="location-filter-btn"
+            onClick={() => onBrowsePlantsInZone('usda', usda.id)}
+          >
+            <span className="location-filter-btn__left">
+              <Sprout size={15} className="location-filter-btn__icon" />
+              <span className="location-filter-btn__copy">
+                <strong>Browse plants in Zone {usda.code}</strong>
+                <span className="location-filter-btn__sub">Open live global Flora catalog</span>
+              </span>
+            </span>
+            <span className="location-filter-btn__badge">
+              <span
+                className="swatch-dot"
+                style={{ backgroundColor: usda.color }}
+                aria-hidden="true"
+              />
+              <span>USDA {usda.code}</span>
+            </span>
+          </button>
+        </div>
 
         <div className="inspector-section">
           <h3 className="section-label">Horticultural Guidance</h3>

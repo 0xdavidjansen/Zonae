@@ -3,15 +3,31 @@ import { geoGraticule10, geoPath } from 'd3-geo';
 import { select } from 'd3-selection';
 import 'd3-transition';
 import { zoom, zoomIdentity, type ZoomBehavior, type ZoomTransform } from 'd3-zoom';
-import { Plus, Minus, RotateCcw, Globe, Grid3X3, X, Sprout, Compass } from 'lucide-react';
+import {
+  Plus,
+  Minus,
+  RotateCcw,
+  Globe,
+  Grid3X3,
+  X,
+  Sprout,
+  Compass,
+  MapPin,
+  Eye,
+  EyeOff,
+} from 'lucide-react';
+import { KOPPEN_BY_ID } from '../data/koppenZones';
 import { MAP_ORIENTATION_CITIES } from '../data/mapCities';
+import { USDA_BY_ID } from '../data/usdaZones';
 import {
   GRID_W,
   getClimateAt,
   type ClimateAtlasDataset,
 } from '../services/climateGridService';
+import type { LocationClimateFilter } from '../services/globalFloraApi';
 import {
   evaluatePlantAtLocation,
+  getLocationClimateTwinRange,
   getPlantSuitabilityRange,
 } from '../services/plantCompatibilityService';
 import {
@@ -37,11 +53,13 @@ interface WorldClimateMapProps {
   layerMode: ClimateLayerMode;
   tempUnit: TemperatureUnit;
   highlightedZoneIds: Set<number> | null;
+  activeLocationFilter: LocationClimateFilter | null;
   selectedPlant: PlantProfile | null;
   pinnedLocation: ClimatePointData | null;
   flyToTarget: { lat: number; lon: number; zoomLevel?: number; seq: number } | null;
   onSelectLocation: (point: ClimatePointData) => void;
   onClearSelectedPlant: () => void;
+  onClearLocationFilter: () => void;
   onLocatePlantOrigin: (plant: PlantProfile) => void;
   onHoverZoneChange?: (zoneId: number | null) => void;
 }
@@ -53,6 +71,7 @@ interface HoverTooltipState {
   preferLeft: boolean;
   preferTop: boolean;
   plantVerdict?: SurvivalVerdict;
+  twinVerdict?: 'exact' | 'close' | 'different';
 }
 
 interface ViewportMetrics {
@@ -84,11 +103,13 @@ export function WorldClimateMap({
   layerMode,
   tempUnit,
   highlightedZoneIds,
+  activeLocationFilter,
   selectedPlant,
   pinnedLocation,
   flyToTarget,
   onSelectLocation,
   onClearSelectedPlant,
+  onClearLocationFilter,
   onLocatePlantOrigin,
   onHoverZoneChange,
 }: WorldClimateMapProps) {
@@ -181,7 +202,17 @@ export function WorldClimateMap({
     return pt ? [pt[0], pt[1]] : null;
   }, [pinnedLocation, projection]);
 
-  // Active raster source: either selected plant global suitability OR climate layer
+  // Climate Twin intersection summary (Köppen ∩ USDA) when filtering for a specific city
+  const twinRange = useMemo(() => {
+    if (!activeLocationFilter || hasSuitabilityModel) return null;
+    return getLocationClimateTwinRange(
+      dataset,
+      activeLocationFilter.koppenId,
+      activeLocationFilter.usdaId
+    );
+  }, [activeLocationFilter, dataset, hasSuitabilityModel]);
+
+  // Active raster source: selected plant suitability, city Climate Twins (Köppen ∩ USDA), or climate layer
   const activeRasterSource = useMemo<{
     grid: Uint8Array;
     mode: RasterPaintMode;
@@ -190,11 +221,14 @@ export function WorldClimateMap({
       const range = getPlantSuitabilityRange(dataset, selectedPlant);
       return { grid: range.grid, mode: 'suitability' };
     }
+    if (twinRange) {
+      return { grid: twinRange.grid, mode: 'twin' };
+    }
     return {
       grid: layerMode === 'koppen' ? dataset.koppenVisual : dataset.usdaVisual,
       mode: layerMode,
     };
-  }, [dataset, hasSuitabilityModel, layerMode, selectedPlant]);
+  }, [dataset, hasSuitabilityModel, layerMode, selectedPlant, twinRange]);
 
   // Repaint & pre-clip the offscreen 1600x840 base raster to landPath ONCE per layer/filter change
   const repaintOffscreenRaster = useCallback(() => {
@@ -380,17 +414,28 @@ export function WorldClimateMap({
     ctx.lineWidth = 1.2 * invScale;
     ctx.stroke(spherePath);
 
-    // 6b. Real wild GBIF / iNaturalist occurrence dots (pre-projected)
+    // 6b. Real wild GBIF / iNaturalist occurrence dots (pre-projected with subtle halo)
     if (showWildDots && projectedWildDots.length > 0) {
-      const dotR = 2.8 * invScale;
-      ctx.fillStyle = 'rgba(192, 86, 33, 0.84)';
-      ctx.strokeStyle = 'rgba(252, 250, 245, 0.92)';
+      const zoomBoost = Math.min(1.45, 0.92 + Math.log2(Math.max(1, t.k)) * 0.22);
+      const coreR = 2.6 * zoomBoost * invScale;
+      const haloR = 5.0 * zoomBoost * invScale;
+
+      ctx.fillStyle = 'rgba(192, 86, 33, 0.22)';
+      for (let i = 0; i < projectedWildDots.length; i++) {
+        const [wx, wy] = projectedWildDots[i];
+        ctx.beginPath();
+        ctx.arc(wx, wy, haloR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.fillStyle = 'rgba(192, 86, 33, 0.92)';
+      ctx.strokeStyle = 'rgba(252, 250, 245, 0.95)';
       ctx.lineWidth = 0.9 * invScale;
 
       for (let i = 0; i < projectedWildDots.length; i++) {
         const [wx, wy] = projectedWildDots[i];
         ctx.beginPath();
-        ctx.arc(wx, wy, dotR, 0, Math.PI * 2);
+        ctx.arc(wx, wy, coreR, 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
       }
@@ -710,6 +755,16 @@ export function WorldClimateMap({
         hasSuitabilityModel && selectedPlant
           ? evaluatePlantAtLocation(selectedPlant, pt).verdict
           : undefined;
+      const twinVerdict: 'exact' | 'close' | 'different' | undefined =
+        !selectedPlant && activeLocationFilter
+          ? pt.koppen.id === activeLocationFilter.koppenId &&
+            pt.usda.id === activeLocationFilter.usdaId
+            ? 'exact'
+            : pt.koppen.id === activeLocationFilter.koppenId &&
+                Math.abs(pt.usda.id - activeLocationFilter.usdaId) === 1
+              ? 'close'
+              : 'different'
+          : undefined;
 
       setHoverInfo({
         point: pt,
@@ -718,10 +773,12 @@ export function WorldClimateMap({
         preferLeft: x > rect.width - 270,
         preferTop: y > rect.height - 150,
         plantVerdict,
+        twinVerdict,
       });
       onHoverZoneChange?.(layerMode === 'koppen' ? pt.koppen.id : pt.usda.id);
     },
     [
+      activeLocationFilter,
       dataset,
       hasSuitabilityModel,
       layerMode,
@@ -826,12 +883,19 @@ export function WorldClimateMap({
           {selectedPlant.wildObservations && selectedPlant.wildObservations.length > 0 && (
             <button
               type="button"
+              id="toggle-wild-sightings-btn"
               className={`suitability-clear-btn ${showWildDots ? 'is-active' : ''}`}
               onClick={() => setShowWildDots((v) => !v)}
-              title="Toggle wild GBIF / iNaturalist sightings on map"
+              aria-pressed={showWildDots}
+              title={
+                showWildDots
+                  ? 'Hide wild GBIF / iNaturalist observations on map'
+                  : 'Show wild GBIF / iNaturalist observations on map'
+              }
             >
               <span className="suitability-dot suitability-dot--wild" />
-              <span>Sightings ({selectedPlant.wildObservations.length})</span>
+              {showWildDots ? <Eye size={11} /> : <EyeOff size={11} />}
+              <span>Wild sightings ({selectedPlant.wildObservations.length})</span>
             </button>
           )}
           <button
@@ -855,6 +919,42 @@ export function WorldClimateMap({
         </div>
       )}
 
+      {/* Active City Climate Twins Overlay Floating Banner (Köppen ∩ USDA Intersection) */}
+      {!selectedPlant && activeLocationFilter && twinRange && (
+        <div className="suitability-banner" role="status" aria-live="polite">
+          <div className="suitability-banner__title">
+            <MapPin size={14} className="suitability-banner__icon" />
+            <span>
+              Climate twins for <strong>{activeLocationFilter.label}</strong>
+              <span className="twin-banner-codes">
+                {' '}
+                ({KOPPEN_BY_ID[activeLocationFilter.koppenId]?.code ?? ''} ∩{' '}
+                {USDA_BY_ID[activeLocationFilter.usdaId]?.code ?? ''})
+              </span>
+            </span>
+          </div>
+          <div className="suitability-legend">
+            <span className="suitability-key">
+              <span className="suitability-dot suitability-dot--thrives" />
+              Exact ({twinRange.exactPct.toFixed(1)}%)
+            </span>
+            <span className="suitability-key">
+              <span className="suitability-dot suitability-dot--twin-close" />
+              ±1 half-zone ({twinRange.closePct.toFixed(1)}%)
+            </span>
+          </div>
+          <button
+            type="button"
+            className="suitability-clear-btn"
+            onClick={onClearLocationFilter}
+            title="Clear city climate twin overlay"
+          >
+            <X size={13} />
+            <span>Climate map</span>
+          </button>
+        </div>
+      )}
+
       {/* Featherlight Cursor Tooltip */}
       {hoverInfo && tooltipStyle && (
         <div className="map-tooltip" style={tooltipStyle} role="status" aria-live="polite">
@@ -868,6 +968,28 @@ export function WorldClimateMap({
                     : hoverInfo.plantVerdict === 'survives-with-care'
                       ? 'Survives with care'
                       : 'Unlikely here'}
+                </strong>
+              </span>
+            </div>
+          )}
+          {!selectedPlant && activeLocationFilter && hoverInfo.twinVerdict && (
+            <div
+              className={`map-tooltip__verdict map-tooltip__verdict--${
+                hoverInfo.twinVerdict === 'exact'
+                  ? 'thrives'
+                  : hoverInfo.twinVerdict === 'close'
+                    ? 'survives-with-care'
+                    : 'unlikely'
+              }`}
+            >
+              <span>
+                {activeLocationFilter.label}:{' '}
+                <strong>
+                  {hoverInfo.twinVerdict === 'exact'
+                    ? 'Exact climate twin'
+                    : hoverInfo.twinVerdict === 'close'
+                      ? 'Close twin (±1 half-zone)'
+                      : 'Different climate'}
                 </strong>
               </span>
             </div>

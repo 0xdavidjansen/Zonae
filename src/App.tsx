@@ -1,16 +1,16 @@
 import { useEffect, useState, useMemo, useCallback, useRef } from 'react';
 import { Compass } from 'lucide-react';
 import { KOPPEN_ZONES } from './data/koppenZones';
-import { FLORA_BY_ID } from './data/floraCatalog';
 import {
   getClimateAt,
   loadClimateAtlasDataset,
   type ClimateAtlasDataset,
 } from './services/climateGridService';
 import {
-  fetchPlantPhoto,
-  getCachedPlantPhoto,
+  PLANTAE_ROOT_TAXON,
   hydrateGlobalPlant,
+  resolveBotanicalTaxonByName,
+  type BotanicalTaxonNode,
   type GlobalPlantSearchResult,
   type LocationClimateFilter,
 } from './services/globalFloraApi';
@@ -25,7 +25,7 @@ import type {
 import type { PlantProfile } from './types/plant';
 import { TopBar } from './components/TopBar';
 import { WorldClimateMap } from './components/WorldClimateMap';
-import { ZoneLegend, type LeftDrawerTab } from './components/ZoneLegend';
+import { ZoneLegend, type FloraScope, type LeftDrawerTab } from './components/ZoneLegend';
 import { InspectorPanel } from './components/InspectorPanel';
 
 export function App() {
@@ -33,6 +33,9 @@ export function App() {
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [leftTab, setLeftTab] = useState<LeftDrawerTab>('plants');
+  const [floraScope, setFloraScope] = useState<FloraScope>('earth');
+  const [selectedTaxon, setSelectedTaxon] = useState<BotanicalTaxonNode>(PLANTAE_ROOT_TAXON);
+  const [browsingTaxonKey, setBrowsingTaxonKey] = useState<string | null>(null);
   const [isDrawerCollapsed, setIsDrawerCollapsed] = useState(false);
   const [layerMode, setLayerMode] = useState<ClimateLayerMode>('koppen');
   const [tempUnit, setTempUnit] = useState<TemperatureUnit>('C');
@@ -41,7 +44,6 @@ export function App() {
   const [savingPlantIds, setSavingPlantIds] = useState<Set<string>>(() => new Set());
 
   const [selectedPlant, setSelectedPlant] = useState<PlantProfile | null>(null);
-  const [photoLoadingPlantId, setPhotoLoadingPlantId] = useState<string | null>(null);
   const [loadingGlobalPlant, setLoadingGlobalPlant] = useState<GlobalPlantSearchResult | null>(
     null
   );
@@ -92,7 +94,6 @@ export function App() {
   const clearPlantSelection = useCallback(() => {
     hydrateAbortRef.current?.abort();
     setLoadingGlobalPlant(null);
-    setPhotoLoadingPlantId(null);
     setSelectedPlant(null);
   }, []);
 
@@ -157,68 +158,9 @@ export function App() {
     [activeLocationFilter, clearPlantSelection]
   );
 
-  const handleSelectCuratedPlant = useCallback((plantId: string | null) => {
-    hydrateAbortRef.current?.abort();
-    setLoadingGlobalPlant(null);
-
-    if (!plantId) {
-      setSelectedPlant(null);
-      return;
-    }
-
-    const base = FLORA_BY_ID[plantId];
-    if (!base) return;
-
-    const cachedMedia = getCachedPlantPhoto(base.scientificName);
-    setSelectedPlant(
-      cachedMedia
-        ? {
-            ...base,
-            imageUrl: base.imageUrl ?? cachedMedia.url,
-            fallbackImageUrl: base.fallbackImageUrl ?? cachedMedia.fallbackUrl,
-            imageAttribution: base.imageAttribution ?? cachedMedia.attribution,
-            wikipediaUrl: base.wikipediaUrl ?? cachedMedia.wikipediaUrl,
-          }
-        : base
-    );
-    setLegendHoveredZoneId(null);
-
-    if (cachedMedia?.url || base.imageUrl) {
-      setPhotoLoadingPlantId(null);
-      return;
-    }
-
-    setPhotoLoadingPlantId(base.id);
-    const ctrl = new AbortController();
-    hydrateAbortRef.current = ctrl;
-    fetchPlantPhoto(base.scientificName, ctrl.signal)
-      .then((media) => {
-        if (ctrl.signal.aborted) return;
-        setPhotoLoadingPlantId((curr) => (curr === base.id ? null : curr));
-        if (!media.url && !media.wikipediaUrl) return;
-        setSelectedPlant((prev) =>
-          prev && prev.id === base.id
-            ? {
-                ...prev,
-                imageUrl: prev.imageUrl ?? media.url,
-                fallbackImageUrl: prev.fallbackImageUrl ?? media.fallbackUrl,
-                imageAttribution: prev.imageAttribution ?? media.attribution,
-                wikipediaUrl: prev.wikipediaUrl ?? media.wikipediaUrl,
-              }
-            : prev
-        );
-      })
-      .catch(() => {
-        if (!ctrl.signal.aborted) {
-          setPhotoLoadingPlantId((curr) => (curr === base.id ? null : curr));
-        }
-      });
-  }, []);
-
   const handleSelectSavedPlant = useCallback((plant: PlantProfile) => {
     hydrateAbortRef.current?.abort();
     setLoadingGlobalPlant(null);
-    setPhotoLoadingPlantId(null);
     setSelectedPlant(plant);
     setLegendHoveredZoneId(null);
   }, []);
@@ -393,6 +335,7 @@ export function App() {
     (location: ClimatePointData) => {
       clearPlantSelection();
       setLeftTab('plants');
+      setFloraScope('earth');
       setIsDrawerCollapsed(false);
       setLegendHoveredZoneId(null);
       setActiveLocationFilter({
@@ -405,6 +348,42 @@ export function App() {
       setSelectedZoneIds([layerMode === 'koppen' ? location.koppen.id : location.usda.id]);
     },
     [clearPlantSelection, layerMode]
+  );
+
+  const handleBrowsePlantsInZone = useCallback(
+    (mode: ClimateLayerMode, zoneId: number) => {
+      clearPlantSelection();
+      setActiveLocationFilter(null);
+      setLayerMode(mode);
+      setLeftTab('plants');
+      setFloraScope('earth');
+      setIsDrawerCollapsed(false);
+      setLegendHoveredZoneId(null);
+      setSelectedZoneIds([zoneId]);
+    },
+    [clearPlantSelection]
+  );
+
+  const handleBrowseTaxonRelatives = useCallback(
+    (scientificName: string, rank: 'family' | 'genus') => {
+      const key = `${rank}:${scientificName}`;
+      setBrowsingTaxonKey(key);
+      resolveBotanicalTaxonByName(scientificName, rank)
+        .then((node) => {
+          if (!node) return;
+          setSelectedTaxon(node);
+          setLeftTab('plants');
+          setFloraScope('earth');
+          setIsDrawerCollapsed(false);
+        })
+        .catch(() => {
+          // non-fatal
+        })
+        .finally(() => {
+          setBrowsingTaxonKey((curr) => (curr === key ? null : curr));
+        });
+    },
+    []
   );
 
   const highlightedZoneIds = useMemo<Set<number> | null>(() => {
@@ -456,11 +435,13 @@ export function App() {
               layerMode={layerMode}
               tempUnit={tempUnit}
               highlightedZoneIds={highlightedZoneIds}
+              activeLocationFilter={activeLocationFilter}
               selectedPlant={selectedPlant}
               pinnedLocation={pinnedLocation}
               flyToTarget={flyToTarget}
               onSelectLocation={handleSelectLocation}
               onClearSelectedPlant={clearPlantSelection}
+              onClearLocationFilter={handleClearFilter}
               onLocatePlantOrigin={handleLocatePlantOrigin}
               onHoverZoneChange={setMapHoveredZoneId}
             />
@@ -469,6 +450,10 @@ export function App() {
               dataset={dataset}
               activeTab={leftTab}
               onTabChange={setLeftTab}
+              floraScope={floraScope}
+              onFloraScopeChange={setFloraScope}
+              selectedTaxon={selectedTaxon}
+              onSelectTaxon={setSelectedTaxon}
               isCollapsed={isDrawerCollapsed}
               onCollapsedChange={setIsDrawerCollapsed}
               layerMode={layerMode}
@@ -500,21 +485,23 @@ export function App() {
               dataset={dataset}
               selectedPlant={selectedPlant}
               isSelectedPlantSaved={Boolean(selectedPlant && savedPlantIdSet.has(selectedPlant.id))}
-              isLoadingPhoto={Boolean(selectedPlant && photoLoadingPlantId === selectedPlant.id)}
+              isLoadingPhoto={false}
               loadingGlobalPlant={loadingGlobalPlant}
               pinnedLocation={pinnedLocation}
               focusedZoneId={focusedZoneId}
               activeLocationFilter={activeLocationFilter}
+              browsingTaxonKey={browsingTaxonKey}
               layerMode={layerMode}
               tempUnit={tempUnit}
               coverage={dataset.coverage}
-              onSelectPlant={handleSelectCuratedPlant}
               onToggleSavePlant={handleToggleSaveProfile}
               onClearPlant={clearPlantSelection}
               onLocatePlantOrigin={handleLocatePlantOrigin}
               onCloseLocation={() => setPinnedLocation(null)}
               onHighlightZoneGlobally={handleHighlightZoneGlobally}
               onFilterPlantsForLocation={handleFilterPlantsForLocation}
+              onBrowsePlantsInZone={handleBrowsePlantsInZone}
+              onBrowseTaxonRelatives={handleBrowseTaxonRelatives}
               onClearZoneFocus={handleClearFilter}
             />
           </>

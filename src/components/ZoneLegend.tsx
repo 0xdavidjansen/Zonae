@@ -38,12 +38,16 @@ import type { PlantProfile, SurvivalVerdict } from '../types/plant';
 import { formatTempRange } from '../utils/temperature';
 
 export type LeftDrawerTab = 'plants' | 'zones';
-type FloraScope = 'earth' | 'saved';
+export type FloraScope = 'earth' | 'saved';
 
 interface ZoneLegendProps {
   dataset: ClimateAtlasDataset;
   activeTab: LeftDrawerTab;
   onTabChange: (tab: LeftDrawerTab) => void;
+  floraScope: FloraScope;
+  onFloraScopeChange: (scope: FloraScope) => void;
+  selectedTaxon: BotanicalTaxonNode;
+  onSelectTaxon: (taxon: BotanicalTaxonNode) => void;
   isCollapsed: boolean;
   onCollapsedChange: (collapsed: boolean) => void;
   layerMode: ClimateLayerMode;
@@ -138,6 +142,10 @@ export function ZoneLegend({
   dataset,
   activeTab,
   onTabChange,
+  floraScope,
+  onFloraScopeChange,
+  selectedTaxon,
+  onSelectTaxon,
   isCollapsed,
   onCollapsedChange,
   layerMode,
@@ -164,11 +172,9 @@ export function ZoneLegend({
   onRemoveLocationAxis,
   onClearFilter,
 }: ZoneLegendProps) {
-  const [floraScope, setFloraScope] = useState<FloraScope>('earth');
   const [plantQuery, setPlantQuery] = useState('');
 
   // Live "All Earth Plants" state (filtered by official botanical taxonomy node)
-  const [selectedTaxon, setSelectedTaxon] = useState<BotanicalTaxonNode>(PLANTAE_ROOT_TAXON);
   const [earthResults, setEarthResults] = useState<GlobalPlantSearchResult[]>([]);
   const [earthTotal, setEarthTotal] = useState<number>(0);
   const [earthPage, setEarthPage] = useState<number>(1);
@@ -593,7 +599,7 @@ export function ZoneLegend({
                 className={`scope-pill ${floraScope === 'earth' ? 'is-active' : ''}`}
                 onClick={() => {
                   clearThumbPreview();
-                  setFloraScope('earth');
+                  onFloraScopeChange('earth');
                 }}
               >
                 <Globe2 size={12} />
@@ -612,7 +618,7 @@ export function ZoneLegend({
                 className={`scope-pill ${floraScope === 'saved' ? 'is-active' : ''}`}
                 onClick={() => {
                   clearThumbPreview();
-                  setFloraScope('saved');
+                  onFloraScopeChange('saved');
                 }}
               >
                 <Heart size={12} />
@@ -710,7 +716,7 @@ export function ZoneLegend({
               <>
                 <BotanicalTaxonomyTree
                   selectedTaxon={selectedTaxon}
-                  onSelectTaxon={setSelectedTaxon}
+                  onSelectTaxon={onSelectTaxon}
                 />
                 <div className="flora-region-row">
                   <span className="flora-region-label">
@@ -765,17 +771,48 @@ export function ZoneLegend({
                 ) : earthResults.length === 0 && !earthLoading ? (
                   <div className="flora-empty">
                     No matching plant species found
-                    {hasZoneFilter ? ' in the selected climate zones' : ''}.
-                    {hasZoneFilter && (
-                      <button
-                        type="button"
-                        className="text-action-btn"
-                        onClick={onClearFilter}
-                      >
-                        <RotateCcw size={12} />
-                        Clear zone filter
-                      </button>
-                    )}
+                    {selectedTaxon.id !== PLANTAE_ROOT_TAXON.id
+                      ? ` in ${selectedTaxon.commonName}`
+                      : ''}
+                    {trimmedQuery ? ` for “${trimmedQuery}”` : ''}
+                    {activeLocationFilter
+                      ? ` growing in ${activeLocationFilter.label}`
+                      : hasZoneFilter
+                        ? ' in the selected climate zones'
+                        : ''}
+                    .
+                    <div className="flora-empty__actions">
+                      {trimmedQuery && (
+                        <button
+                          type="button"
+                          className="text-action-btn"
+                          onClick={() => setPlantQuery('')}
+                        >
+                          <X size={12} />
+                          Clear search
+                        </button>
+                      )}
+                      {selectedTaxon.id !== PLANTAE_ROOT_TAXON.id && (
+                        <button
+                          type="button"
+                          className="text-action-btn"
+                          onClick={() => onSelectTaxon(PLANTAE_ROOT_TAXON)}
+                        >
+                          <RotateCcw size={12} />
+                          All Plants
+                        </button>
+                      )}
+                      {hasZoneFilter && (
+                        <button
+                          type="button"
+                          className="text-action-btn"
+                          onClick={onClearFilter}
+                        >
+                          <RotateCcw size={12} />
+                          Clear climate filter
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ) : (
                   <>
@@ -897,7 +934,7 @@ export function ZoneLegend({
                   className="text-action-btn"
                   onClick={() => {
                   clearThumbPreview();
-                  setFloraScope('earth');
+                  onFloraScopeChange('earth');
                 }}
                 >
                   <Globe2 size={12} />

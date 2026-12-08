@@ -88,6 +88,7 @@ export interface PlantProfile {
   gbifKey?: number;
   inatId?: number;
   taxonomy?: {
+    genus?: string;
     family?: string;
     order?: string;
     className?: string;

@@ -7,7 +7,7 @@ import type { ClimateLayerMode } from '../types/climate';
 export const BASE_MAP_W = 1600;
 export const BASE_MAP_H = 840;
 
-export type RasterPaintMode = ClimateLayerMode | 'suitability';
+export type RasterPaintMode = ClimateLayerMode | 'suitability' | 'twin';
 
 const INVALID_COORD = -1000;
 const INV6 = 1 / 6;
@@ -88,6 +88,14 @@ const SUITABILITY_PALETTE = buildPaletteTables(
     { id: 1, color: '#dfd9cc' }, // Unlikely — muted warm parchment
     { id: 2, color: '#e5aa44' }, // Survives with care — golden ochre
     { id: 3, color: '#2d7a55' }, // Thrives — rich botanical emerald
+  ],
+  3
+);
+const TWIN_PALETTE = buildPaletteTables(
+  [
+    { id: 1, color: '#dfd9cc' }, // Different climate — muted warm parchment
+    { id: 2, color: '#90c2a7' }, // Close twin (same Köppen + ±1 USDA half-zone) — soft sage
+    { id: 3, color: '#237551' }, // Exact climate twin (Köppen ∩ USDA) — deep botanical emerald
   ],
   3
 );
@@ -290,7 +298,9 @@ export function paintClimateRaster(
       ? KOPPEN_PALETTE
       : mode === 'usda'
         ? USDA_PALETTE
-        : SUITABILITY_PALETTE;
+        : mode === 'twin'
+          ? TWIN_PALETTE
+          : SUITABILITY_PALETTE;
   const maxId = mode === 'koppen' ? 31 : mode === 'usda' ? 26 : 3;
 
   const lutSize = maxId + 1;
@@ -299,7 +309,7 @@ export function paintClimateRaster(
   const lutG = new Uint8Array(lutSize);
   const lutB = new Uint8Array(lutSize);
 
-  if (mode !== 'suitability' && activeZoneIds && activeZoneIds.size > 0) {
+  if (mode !== 'suitability' && mode !== 'twin' && activeZoneIds && activeZoneIds.size > 0) {
     for (let id = 1; id <= maxId; id++) {
       if (activeZoneIds.has(id)) {
         colorLut[id] = palette.full[id];

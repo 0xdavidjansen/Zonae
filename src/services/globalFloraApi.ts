@@ -109,6 +109,8 @@ interface INatTaxonRaw {
   id: number;
   name: string;
   rank?: string;
+  iconic_taxon_name?: string;
+  ancestor_ids?: number[];
   preferred_common_name?: string;
   observations_count?: number;
   wikipedia_url?: string;
@@ -126,12 +128,31 @@ interface INatTaxonRaw {
 interface GbifSpeciesRaw {
   key: number;
   nubKey?: number;
+  kingdom?: string;
+  kingdomKey?: number;
   scientificName?: string;
   canonicalName?: string;
   family?: string;
   order?: string;
   class?: string;
   vernacularNames?: Array<{ vernacularName?: string; language?: string }>;
+}
+
+/** Strict kingdom guard ensuring only Kingdom Plantae (taxon_id 47126) ever enters Zonae */
+function isPlantaeTaxon(t: INatTaxonRaw): boolean {
+  if (t.iconic_taxon_name) {
+    return t.iconic_taxon_name === 'Plantae';
+  }
+  if (Array.isArray(t.ancestor_ids) && t.ancestor_ids.length > 0) {
+    return t.ancestor_ids.includes(PLANTAE_ROOT_TAXON.id);
+  }
+  return true;
+}
+
+function isPlantaeGbif(item: GbifSpeciesRaw): boolean {
+  if (typeof item.kingdomKey === 'number') return item.kingdomKey === 6;
+  if (item.kingdom) return item.kingdom === 'Plantae';
+  return true;
 }
 
 interface InferredClimateEnvelope {
@@ -166,6 +187,12 @@ const taxonomyChildrenCache = new Map<
   string,
   { items: BotanicalTaxonNode[]; total: number }
 >();
+const resolvedTaxonByNameCache = new Map<string, BotanicalTaxonNode | null>();
+const circleSpeciesCache = new Map<
+  string,
+  { total: number; items: Array<{ count: number; taxon: INatTaxonRaw }> }
+>();
+const gbifSpeciesMetaCache = new Map<number, GlobalPlantSearchResult | null>();
 const hydratedPlantCache = new Map<string, PlantProfile>();
 const envelopeCache = new Map<string, InferredClimateEnvelope>();
 const compactEnvelopeCache = new Map<string, CompactPersistedEnvelope>();
@@ -297,7 +324,7 @@ export async function fetchBotanicalChildren(
   };
 
   const nextRank = getNextBotanicalRank(childRank);
-  const items: BotanicalTaxonNode[] = (json.results ?? []).map((t) => ({
+  const items: BotanicalTaxonNode[] = (json.results ?? []).filter(isPlantaeTaxon).map((t) => ({
     id: t.id,
     name: t.name,
     commonName: t.preferred_common_name ? titleCase(t.preferred_common_name) : t.name,
@@ -313,6 +340,53 @@ export async function fetchBotanicalChildren(
     total,
     hasMore: page * perPage < total,
   };
+}
+
+/**
+ * Resolves a botanical family, genus, or order scientific name to its official
+ * iNaturalist BotanicalTaxonNode (cached) for click-to-browse relatives.
+ */
+export async function resolveBotanicalTaxonByName(
+  scientificName: string,
+  rank: 'order' | 'family' | 'genus',
+  signal?: AbortSignal
+): Promise<BotanicalTaxonNode | null> {
+  const clean = scientificName.trim();
+  if (!clean) return null;
+  const cacheKey = `${rank}:${clean.toLowerCase()}`;
+  if (resolvedTaxonByNameCache.has(cacheKey)) {
+    return resolvedTaxonByNameCache.get(cacheKey) ?? null;
+  }
+
+  const params = new URLSearchParams({
+    q: clean,
+    rank,
+    taxon_id: String(PLANTAE_ROOT_TAXON.id),
+    is_active: 'true',
+    per_page: '6',
+  });
+
+  const res = await fetch(`https://api.inaturalist.org/v1/taxa?${params.toString()}`, { signal });
+  if (!res.ok) return null;
+
+  const json = (await res.json()) as { results?: INatTaxonRaw[] };
+  const plantResults = (json.results ?? []).filter(isPlantaeTaxon);
+  const exact =
+    plantResults.find((t) => t.name.toLowerCase() === clean.toLowerCase()) ?? plantResults[0];
+  if (!exact) {
+    resolvedTaxonByNameCache.set(cacheKey, null);
+    return null;
+  }
+
+  const node: BotanicalTaxonNode = {
+    id: exact.id,
+    name: exact.name,
+    commonName: exact.preferred_common_name ? titleCase(exact.preferred_common_name) : exact.name,
+    rank,
+    childRank: getNextBotanicalRank(rank),
+  };
+  resolvedTaxonByNameCache.set(cacheKey, node);
+  return node;
 }
 
 /** Extra ecological hotspots ensuring every Köppen & USDA zone has a rich sampling anchor */
@@ -693,6 +767,85 @@ function envelopeMatchesZoneFilter(
 }
 
 /**
+ * Automatic GBIF geographic bounding-box facet fallback for Plantae species around a circle.
+ * Guarantees cities/zones always surface rich plant candidates even if iNaturalist rate-limits (HTTP 429).
+ */
+async function fetchGbifCircleCandidates(
+  circle: ZoneSampleCircle,
+  page: number,
+  limit: number,
+  signal?: AbortSignal
+): Promise<{ total: number; items: GlobalPlantSearchResult[] }> {
+  try {
+    const dLat = Math.max(0.25, circle.radiusKm / 111);
+    const cosLat = Math.max(0.25, Math.cos((circle.lat * Math.PI) / 180));
+    const dLon = Math.max(0.25, circle.radiusKm / (111 * cosLat));
+    const minLat = Math.max(-89, circle.lat - dLat).toFixed(3);
+    const maxLat = Math.min(89, circle.lat + dLat).toFixed(3);
+    const minLon = Math.max(-180, circle.lng - dLon).toFixed(3);
+    const maxLon = Math.min(180, circle.lng + dLon).toFixed(3);
+    const facetOffset = (page - 1) * limit;
+
+    const url = `https://api.gbif.org/v1/occurrence/search?kingdomKey=6&hasCoordinate=true&hasGeospatialIssue=false&occurrenceStatus=PRESENT&decimalLatitude=${minLat},${maxLat}&decimalLongitude=${minLon},${maxLon}&facet=speciesKey&facetOffset=${facetOffset}&facetLimit=${limit}&limit=0`;
+    const res = await fetch(url, { signal });
+    if (!res.ok) return { total: 0, items: [] };
+
+    const json = (await res.json()) as {
+      count?: number;
+      facets?: Array<{ field?: string; counts?: Array<{ name?: string; count?: number }> }>;
+    };
+    const counts = json.facets?.[0]?.counts ?? [];
+    if (counts.length === 0) return { total: 0, items: [] };
+
+    const resolved = await Promise.all(
+      counts.map(async (entry): Promise<GlobalPlantSearchResult | null> => {
+        const key = Number(entry.name);
+        if (!Number.isFinite(key) || key <= 0) return null;
+        if (gbifSpeciesMetaCache.has(key)) {
+          const cached = gbifSpeciesMetaCache.get(key);
+          return cached ? { ...cached, observationsCount: entry.count ?? cached.observationsCount } : null;
+        }
+        try {
+          const spRes = await fetch(`https://api.gbif.org/v1/species/${key}`, { signal });
+          if (!spRes.ok) return null;
+          const sp = (await spRes.json()) as GbifSpeciesRaw & {
+            vernacularName?: string;
+            rank?: string;
+          };
+          if (!isPlantaeGbif(sp)) {
+            gbifSpeciesMetaCache.set(key, null);
+            return null;
+          }
+          const sci = sp.canonicalName ?? sp.scientificName;
+          if (!sci || (sp.rank && sp.rank !== 'SPECIES')) {
+            gbifSpeciesMetaCache.set(key, null);
+            return null;
+          }
+          const mapped: GlobalPlantSearchResult = {
+            id: `gbif-${sp.nubKey ?? key}`,
+            gbifKey: sp.nubKey ?? key,
+            commonName: sp.vernacularName ? titleCase(sp.vernacularName) : sci,
+            scientificName: sci,
+            rank: 'species',
+            observationsCount: entry.count ?? 0,
+            family: sp.family,
+          };
+          gbifSpeciesMetaCache.set(key, mapped);
+          return mapped;
+        } catch {
+          return null;
+        }
+      })
+    );
+
+    const items = resolved.filter((x): x is GlobalPlantSearchResult => x !== null);
+    return { total: Math.max(items.length, counts.length >= limit ? (page + 1) * limit : facetOffset + items.length), items };
+  } catch {
+    return { total: 0, items: [] };
+  }
+}
+
+/**
  * Searches ALL ~400,000+ known plant species on Earth, strictly filtered to species whose
  * empirical USDA / Köppen climate envelope overlaps the user's selected zone(s) or city.
  * Supports progressive streaming via `onProgress` so verified plants appear in ~0.5s!
@@ -735,9 +888,10 @@ export async function searchAllEarthPlants(
 
     if (trimmed) {
       // Search global Plantae taxa matching the text query (+ optional taxon branch), then verify zones
+      // Note: iNaturalist /v1/taxa requires `taxon_id` (47126 = Plantae) because it ignores `iconic_taxa`!
       const searchPerPage = 28;
       const params = new URLSearchParams({
-        iconic_taxa: 'Plantae',
+        taxon_id: String(activeTaxonId),
         rank: 'species',
         is_active: 'true',
         q: trimmed,
@@ -745,9 +899,6 @@ export async function searchAllEarthPlants(
         per_page: String(searchPerPage),
         order_by: 'observations_count',
       });
-      if (activeTaxonId !== PLANTAE_ROOT_TAXON.id) {
-        params.set('taxon_id', String(activeTaxonId));
-      }
 
       const inatRes = await fetch(`https://api.inaturalist.org/v1/taxa?${params.toString()}`, {
         signal,
@@ -758,7 +909,7 @@ export async function searchAllEarthPlants(
           results?: INatTaxonRaw[];
         };
         rawTotal = json.total_results ?? 0;
-        candidates = (json.results ?? []).map(mapInatTaxon);
+        candidates = (json.results ?? []).filter(isPlantaeTaxon).map(mapInatTaxon);
       }
 
       // Supplement rare queries from GBIF Backbone (when searching all Plantae)
@@ -777,6 +928,7 @@ export async function searchAllEarthPlants(
             };
             const existingSci = new Set(candidates.map((r) => r.scientificName.toLowerCase()));
             for (const item of gJson.results ?? []) {
+              if (!isPlantaeGbif(item)) continue;
               const sci = item.canonicalName ?? item.scientificName;
               if (!sci || existingSci.has(sci.toLowerCase())) continue;
               existingSci.add(sci.toLowerCase());
@@ -834,6 +986,11 @@ export async function searchAllEarthPlants(
             },
             ...baseCircles
               .filter((c) => {
+                // Skip circles right on top of the pinned city (avoids duplicate iNat calls)
+                const tooCloseToCity =
+                  Math.abs(c.lat - zoneFilter.locationFilter!.lat) < 4 &&
+                  Math.abs(c.lng - zoneFilter.locationFilter!.lon) < 4;
+                if (tooCloseToCity) return false;
                 // Keep only additional circles whose climate also matches the city's partner axis
                 const pt = getClimateAt(zoneFilter.dataset, c.lat, c.lng, {
                   includeCountry: false,
@@ -857,6 +1014,10 @@ export async function searchAllEarthPlants(
         circles.length > 0 ? Math.max(10, Math.ceil(candidateTarget / circles.length) + 3) : 0;
 
       const circleFetches = circles.map(async (circle) => {
+        const cacheKey = `${activeTaxonId}:${circle.lat.toFixed(2)}:${circle.lng.toFixed(2)}:${circle.radiusKm}:${page}:${perCircle}`;
+        const cached = circleSpeciesCache.get(cacheKey);
+        if (cached) return { ...cached, rateLimited: false };
+
         const params = new URLSearchParams({
           iconic_taxa: 'Plantae',
           taxon_id: String(activeTaxonId),
@@ -869,19 +1030,37 @@ export async function searchAllEarthPlants(
           per_page: String(perCircle),
         });
 
-        const res = await fetch(
-          `https://api.inaturalist.org/v1/observations/species_counts?${params.toString()}`,
-          { signal }
-        );
-        if (!res.ok) return { total: 0, items: [] as Array<{ count: number; taxon: INatTaxonRaw }> };
-        const json = (await res.json()) as {
-          total_results?: number;
-          results?: Array<{ count: number; taxon: INatTaxonRaw }>;
-        };
-        return {
-          total: json.total_results ?? 0,
-          items: (json.results ?? []).filter((r) => r.taxon && r.taxon.rank === 'species'),
-        };
+        try {
+          const res = await fetch(
+            `https://api.inaturalist.org/v1/observations/species_counts?${params.toString()}`,
+            { signal }
+          );
+          if (!res.ok) {
+            return {
+              total: 0,
+              items: [] as Array<{ count: number; taxon: INatTaxonRaw }>,
+              rateLimited: res.status === 429,
+            };
+          }
+          const json = (await res.json()) as {
+            total_results?: number;
+            results?: Array<{ count: number; taxon: INatTaxonRaw }>;
+          };
+          const out = {
+            total: json.total_results ?? 0,
+            items: (json.results ?? []).filter(
+              (r) => r.taxon && r.taxon.rank === 'species' && isPlantaeTaxon(r.taxon)
+            ),
+          };
+          circleSpeciesCache.set(cacheKey, out);
+          return { ...out, rateLimited: false };
+        } catch {
+          return {
+            total: 0,
+            items: [] as Array<{ count: number; taxon: INatTaxonRaw }>,
+            rateLimited: false,
+          };
+        }
       });
 
       // Run global taxon species query in parallel when filtering a specific botanical branch
@@ -909,7 +1088,7 @@ export async function searchAllEarthPlants(
             };
             return {
               total: json.total_results ?? 0,
-              items: (json.results ?? []).map(mapInatTaxon),
+              items: (json.results ?? []).filter(isPlantaeTaxon).map(mapInatTaxon),
             };
           })()
         : Promise.resolve({ total: 0, items: [] as GlobalPlantSearchResult[] });
@@ -956,7 +1135,30 @@ export async function searchAllEarthPlants(
         }
       }
 
-      const allMerged = orderedIds.map((id) => mergedMap.get(id)!);
+      let allMerged = orderedIds.map((id) => mergedMap.get(id)!);
+
+      // Automatic GBIF geographic fallback if iNaturalist rate-limited (429) or returned no circle hits
+      if (!isSubTaxon && allMerged.length < 6 && circles.length > 0 && !signal?.aborted) {
+        const gbifFallback = await fetchGbifCircleCandidates(
+          circles[0],
+          page,
+          Math.max(24, perPage + 4),
+          signal
+        );
+        if (gbifFallback.items.length > 0) {
+          const seenSci = new Set(allMerged.map((x) => x.scientificName.toLowerCase()));
+          for (const gItem of gbifFallback.items) {
+            if (!seenSci.has(gItem.scientificName.toLowerCase())) {
+              seenSci.add(gItem.scientificName.toLowerCase());
+              allMerged.push(gItem);
+            }
+          }
+          rawTotal = Math.max(rawTotal, gbifFallback.total);
+        } else if (settled.some((s) => s.rateLimited) && allMerged.length === 0) {
+          throw new Error('iNaturalist rate limit reached briefly — please wait a few seconds and retry.');
+        }
+      }
+
       const filteredNew = excludeIds
         ? allMerged.filter((item) => !excludeIds.has(item.id))
         : allMerged;
@@ -1053,8 +1255,9 @@ export async function searchAllEarthPlants(
   }
 
   // Unfiltered mode (no zones selected): browse/search all ~400,000+ Plantae species on Earth
+  // Always pass `taxon_id` (47126 = Plantae or selected branch) because /v1/taxa ignores `iconic_taxa`!
   const params = new URLSearchParams({
-    iconic_taxa: 'Plantae',
+    taxon_id: String(activeTaxonId),
     rank: 'species',
     is_active: 'true',
     page: String(page),
@@ -1064,12 +1267,6 @@ export async function searchAllEarthPlants(
 
   if (trimmed) {
     params.set('q', trimmed);
-  }
-
-  if (activeTaxonId !== PLANTAE_ROOT_TAXON.id) {
-    params.set('taxon_id', String(activeTaxonId));
-  } else if (!trimmed) {
-    params.set('taxon_id', String(PLANTAE_ROOT_TAXON.id));
   }
 
   const inatUrl = `https://api.inaturalist.org/v1/taxa?${params.toString()}`;
@@ -1084,7 +1281,7 @@ export async function searchAllEarthPlants(
       results?: INatTaxonRaw[];
     };
     totalResults = json.total_results ?? 0;
-    results = (json.results ?? []).map(mapInatTaxon);
+    results = (json.results ?? []).filter(isPlantaeTaxon).map(mapInatTaxon);
   }
 
   // If searching for a rare botanical name not yet indexed in iNaturalist, fall back to GBIF (~400k+ Plantae)
@@ -1101,6 +1298,7 @@ export async function searchAllEarthPlants(
         };
         const existingSci = new Set(results.map((r) => r.scientificName.toLowerCase()));
         for (const item of gJson.results ?? []) {
+          if (!isPlantaeGbif(item)) continue;
           const sci = item.canonicalName ?? item.scientificName;
           if (!sci || existingSci.has(sci.toLowerCase())) continue;
           existingSci.add(sci.toLowerCase());
@@ -1159,17 +1357,18 @@ export async function fetchPlantPhoto(
     const res = await fetch(
       `https://api.inaturalist.org/v1/taxa?q=${encodeURIComponent(
         cleanName
-      )}&iconic_taxa=Plantae&per_page=5`,
+      )}&taxon_id=${PLANTAE_ROOT_TAXON.id}&per_page=5`,
       { signal }
     );
     if (res.ok) {
       const json = (await res.json()) as { results?: INatTaxonRaw[] };
+      const plantResults = (json.results ?? []).filter(isPlantaeTaxon);
       const best =
-        json.results?.find(
+        plantResults.find(
           (r) => r.name.toLowerCase() === cleanName.toLowerCase() && r.default_photo?.medium_url
         ) ??
-        json.results?.find((r) => r.default_photo?.medium_url) ??
-        json.results?.[0];
+        plantResults.find((r) => r.default_photo?.medium_url) ??
+        plantResults[0];
 
       inatMedium = best?.default_photo?.medium_url;
       inatSquare = best?.default_photo?.square_url;
@@ -1289,6 +1488,7 @@ export async function hydrateGlobalPlant(
       .then((r) => (r.ok ? r.json() : null))
       .catch(() => null) as Promise<{
       usageKey?: number;
+      genus?: string;
       family?: string;
       order?: string;
       class?: string;
@@ -1309,6 +1509,7 @@ export async function hydrateGlobalPlant(
   ]);
 
   const gbifKey = item.gbifKey ?? gbifMatch?.usageKey;
+  const genus = gbifMatch?.genus ?? item.scientificName.trim().split(/\s+/)[0];
   const family = gbifMatch?.family ?? item.family;
   const order = gbifMatch?.order;
   const className = gbifMatch?.class;
@@ -1402,7 +1603,7 @@ export async function hydrateGlobalPlant(
     wikipediaUrl: item.wikipediaUrl ?? wikiSummary?.content_urls?.desktop?.page,
     gbifKey,
     inatId: item.inatId,
-    taxonomy: { family, order, className },
+    taxonomy: { genus, family, order, className },
     conservationStatus: item.conservationStatus,
     observationsCount: item.observationsCount,
     wildObservations: dedupedPoints,

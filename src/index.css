@@ -2677,6 +2677,70 @@ input {
   box-shadow: 0 0 0 1.5px rgba(252, 250, 245, 0.9);
 }
 
+.suitability-dot--twin-close {
+  background: #90c2a7;
+}
+
+.twin-banner-codes {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--accent-moss);
+}
+
+.relatives-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 7px;
+}
+
+.relatives-bar__icon {
+  color: var(--accent-moss);
+  flex-shrink: 0;
+}
+
+.relatives-bar__label {
+  font-size: 0.68rem;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.relative-taxon-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border: 1px solid rgba(45, 106, 79, 0.28);
+  border-radius: var(--radius-pill);
+  background: var(--surface-active);
+  font-size: 0.69rem;
+  font-weight: 600;
+  color: var(--accent-moss-strong);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.relative-taxon-chip:hover:not(:disabled) {
+  background: var(--accent-moss);
+  border-color: var(--accent-moss);
+  color: #fcfaf5;
+}
+
+.relative-taxon-chip:disabled {
+  opacity: 0.7;
+  cursor: default;
+}
+
+.relative-taxon-chip__rank {
+  font-family: var(--font-mono);
+  font-size: 0.56rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  opacity: 0.72;
+}
+
 .suitability-clear-btn {
   display: inline-flex;
   align-items: center;
@@ -3013,8 +3077,34 @@ input {
 .location-filter-btn__left {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   min-width: 0;
+  text-align: left;
+}
+
+.location-filter-btn__icon {
+  flex-shrink: 0;
+}
+
+.location-filter-btn__copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  line-height: 1.25;
+}
+
+.location-filter-btn__copy strong {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.location-filter-btn__sub {
+  font-size: 0.69rem;
+  font-weight: 500;
+  opacity: 0.84;
 }
 
 .location-filter-btn__badge {
