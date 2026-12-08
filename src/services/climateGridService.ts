@@ -165,11 +165,12 @@ export function loadClimateAtlasDataset(): Promise<ClimateAtlasDataset> {
   if (cachedPromise) return cachedPromise;
 
   cachedPromise = (async () => {
+    const baseUrl = import.meta.env.BASE_URL;
     const [primaryImg, statsImg, coverageRes, worldRes] = await Promise.all([
-      loadImagePixels('/data/climate-grid-0p25.png'),
-      loadImagePixels('/data/climate-stats-0p5.png'),
-      fetch('/data/climate-coverage.json'),
-      fetch('/data/countries-50m.json'),
+      loadImagePixels(`${baseUrl}data/climate-grid-0p25.png`),
+      loadImagePixels(`${baseUrl}data/climate-stats-0p5.png`),
+      fetch(`${baseUrl}data/climate-coverage.json`),
+      fetch(`${baseUrl}data/countries-50m.json`),
     ]);
 
     if (!coverageRes.ok || !worldRes.ok) {
