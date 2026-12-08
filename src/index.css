@@ -1548,6 +1548,324 @@ input {
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--ink-muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ==========================================================================
+   Expandable Official Botanical Taxonomy Tree (Bounded to Sidebar Width)
+   ========================================================================== */
+.taxonomy-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.taxonomy-trigger-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.taxonomy-trigger-btn {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  height: 30px;
+  padding: 0 9px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--surface-paper-solid);
+  color: var(--ink-primary);
+  font-size: 0.74rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease;
+}
+
+.taxonomy-trigger-btn:hover {
+  background: var(--surface-paper-muted);
+  border-color: var(--border-strong);
+}
+
+.taxonomy-trigger-btn.is-filtered {
+  background: var(--surface-active);
+  border-color: rgba(45, 106, 79, 0.36);
+  color: var(--accent-moss-strong);
+}
+
+.taxonomy-trigger-btn__left {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.taxonomy-trigger-btn__icon {
+  color: var(--accent-moss);
+  flex-shrink: 0;
+}
+
+.taxonomy-trigger-btn__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.taxonomy-trigger-btn__latin {
+  font-style: italic;
+  font-weight: 400;
+  font-size: 0.69rem;
+  color: var(--ink-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 1;
+}
+
+.taxonomy-trigger-btn__meta {
+  font-family: var(--font-mono);
+  font-size: 0.61rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-muted);
+  flex-shrink: 0;
+}
+
+.taxonomy-trigger-btn.is-filtered .taxonomy-trigger-btn__meta {
+  color: var(--accent-moss);
+}
+
+.taxonomy-clear-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 30px;
+  flex-shrink: 0;
+  padding: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--surface-paper-solid);
+  color: var(--ink-muted);
+  cursor: pointer;
+  transition: background-color 130ms ease, color 130ms ease, border-color 130ms ease;
+}
+
+.taxonomy-clear-btn:hover {
+  background: var(--surface-paper-muted);
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+
+.taxonomy-tree-panel {
+  max-height: 214px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 5px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: rgba(252, 250, 245, 0.96);
+  scrollbar-width: thin;
+}
+
+.tax-tree-root,
+.tax-tree-children {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.tax-tree-children {
+  margin-left: 8px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border-subtle);
+}
+
+.tax-tree-item {
+  min-width: 0;
+}
+
+.tax-node-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 25px;
+  padding: 1px 4px 1px 2px;
+  border-radius: var(--radius-sm);
+  transition: background-color 120ms ease;
+}
+
+.tax-node-row:hover {
+  background: var(--surface-paper-muted);
+}
+
+.tax-node-row.is-selected {
+  background: var(--surface-active);
+}
+
+.tax-node-row--root {
+  margin-bottom: 2px;
+  padding-bottom: 3px;
+  border-bottom: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+}
+
+.tax-expand-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ink-muted);
+  cursor: pointer;
+}
+
+.tax-expand-btn:hover {
+  background: rgba(34, 54, 46, 0.08);
+  color: var(--ink-primary);
+}
+
+.tax-leaf-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+}
+
+.tax-leaf-dot::after {
+  content: '';
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--border-strong);
+}
+
+.tax-node-row.is-selected .tax-leaf-dot::after {
+  background: var(--accent-moss);
+}
+
+.tax-node-btn {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 2px 3px;
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.tax-node-common {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--ink-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 1;
+}
+
+.tax-node-row.is-selected .tax-node-common {
+  color: var(--accent-moss-strong);
+}
+
+.tax-node-latin {
+  font-size: 0.66rem;
+  font-style: italic;
+  color: var(--ink-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 2;
+}
+
+.tax-node-rank {
+  font-family: var(--font-mono);
+  font-size: 0.56rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--ink-muted);
+  opacity: 0;
+  flex-shrink: 0;
+  transition: opacity 110ms ease;
+}
+
+.tax-node-row:hover .tax-node-rank,
+.tax-node-row.is-selected .tax-node-rank {
+  opacity: 0.85;
+}
+
+.tax-node-row.is-selected .tax-node-rank {
+  color: var(--accent-moss);
+}
+
+.tax-tree-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  font-size: 0.69rem;
+  color: var(--ink-muted);
+}
+
+.tax-tree-status--error {
+  color: var(--accent-terracotta);
+}
+
+.tax-inline-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 0.69rem;
+  font-weight: 600;
+  color: var(--accent-moss);
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+.tax-tree-more-wrap {
+  padding: 2px 0 3px 18px;
+}
+
+.tax-tree-more-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  background: var(--surface-paper-muted);
+  font-size: 0.66rem;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.tax-tree-more-btn:hover:not(:disabled) {
+  background: var(--surface-active);
+  color: var(--accent-moss-strong);
 }
 
 .flora-search-wrap {
@@ -2662,6 +2980,59 @@ input {
 .secondary-full-btn:hover {
   background: var(--surface-paper-muted);
   border-color: var(--border-strong);
+}
+
+.location-filter-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 11px;
+  border: 1px solid rgba(45, 106, 79, 0.34);
+  border-radius: var(--radius-md);
+  background: var(--accent-moss);
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #fcfaf5;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, transform 120ms ease;
+}
+
+.location-filter-btn:hover {
+  background: var(--accent-moss-strong);
+  border-color: var(--accent-moss-strong);
+}
+
+.location-filter-btn.is-active {
+  background: var(--surface-active);
+  border-color: rgba(45, 106, 79, 0.42);
+  color: var(--accent-moss-strong);
+}
+
+.location-filter-btn__left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.location-filter-btn__badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  background: rgba(252, 250, 245, 0.18);
+  font-family: var(--font-mono);
+  font-size: 0.69rem;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.location-filter-btn.is-active .location-filter-btn__badge {
+  background: var(--surface-paper-solid);
+  color: var(--ink-primary);
 }
 
 /* Mini Filter Chips & Matched Plant List inside Location/Zone Inspector */

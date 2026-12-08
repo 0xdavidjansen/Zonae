@@ -20,11 +20,12 @@ import { KOPPEN_BY_ID, KOPPEN_GROUPS, KOPPEN_GROUP_ORDER, KOPPEN_ZONES } from '.
 import { USDA_BY_ID, USDA_ZONES } from '../data/usdaZones';
 import type { ClimateAtlasDataset, CoverageStats } from '../services/climateGridService';
 import {
-  WORLD_PLANT_FAMILIES,
+  PLANTAE_ROOT_TAXON,
   searchAllEarthPlants,
+  type BotanicalTaxonNode,
   type GlobalPlantSearchResult,
-  type WorldPlantFamilyFilter,
 } from '../services/globalFloraApi';
+import { BotanicalTaxonomyTree } from './BotanicalTaxonomyTree';
 import { evaluatePlantAtLocation } from '../services/plantCompatibilityService';
 import type {
   ClimateLayerMode,
@@ -42,6 +43,8 @@ interface ZoneLegendProps {
   dataset: ClimateAtlasDataset;
   activeTab: LeftDrawerTab;
   onTabChange: (tab: LeftDrawerTab) => void;
+  isCollapsed: boolean;
+  onCollapsedChange: (collapsed: boolean) => void;
   layerMode: ClimateLayerMode;
   tempUnit: TemperatureUnit;
   coverage: CoverageStats;
@@ -117,6 +120,8 @@ export function ZoneLegend({
   dataset,
   activeTab,
   onTabChange,
+  isCollapsed,
+  onCollapsedChange,
   layerMode,
   tempUnit,
   coverage,
@@ -139,14 +144,11 @@ export function ZoneLegend({
   onHoverLegendZone,
   onClearFilter,
 }: ZoneLegendProps) {
-  const [isCollapsed, setIsCollapsed] = useState(false);
   const [floraScope, setFloraScope] = useState<FloraScope>('earth');
   const [plantQuery, setPlantQuery] = useState('');
 
-  // Live "All Earth Plants" state
-  const [selectedFamily, setSelectedFamily] = useState<WorldPlantFamilyFilter>(
-    WORLD_PLANT_FAMILIES[0]
-  );
+  // Live "All Earth Plants" state (filtered by official botanical taxonomy node)
+  const [selectedTaxon, setSelectedTaxon] = useState<BotanicalTaxonNode>(PLANTAE_ROOT_TAXON);
   const [earthResults, setEarthResults] = useState<GlobalPlantSearchResult[]>([]);
   const [earthTotal, setEarthTotal] = useState<number>(0);
   const [earthPage, setEarthPage] = useState<number>(1);
@@ -251,7 +253,7 @@ export function ZoneLegend({
       setEarthPage(1);
 
       searchAllEarthPlants(trimmedQuery, {
-        family: selectedFamily,
+        taxonId: selectedTaxon.id,
         page: 1,
         perPage: 20,
         signal: ctrl.signal,
@@ -285,14 +287,14 @@ export function ZoneLegend({
     return () => {
       window.clearTimeout(timer);
     };
-  }, [dataset, layerMode, selectedFamily, selectedZoneIds, shouldQueryEarth, trimmedQuery, zoneFilterKey]);
+  }, [dataset, layerMode, selectedTaxon.id, selectedZoneIds, shouldQueryEarth, trimmedQuery, zoneFilterKey]);
 
   const handleLoadMoreEarth = () => {
     if (earthLoading || !earthHasMore) return;
     const nextPage = earthPage + 1;
     setEarthLoading(true);
     searchAllEarthPlants(trimmedQuery, {
-      family: selectedFamily,
+      taxonId: selectedTaxon.id,
       page: nextPage,
       perPage: 24,
       zoneFilter:
@@ -359,7 +361,7 @@ export function ZoneLegend({
         type="button"
         id="legend-expand-btn"
         className="legend-reopen-btn"
-        onClick={() => setIsCollapsed(false)}
+        onClick={() => onCollapsedChange(false)}
         aria-label="Open flora encyclopedia and climate zones drawer"
       >
         {activeTab === 'plants' ? <Sprout size={15} /> : <Layers size={15} />}
@@ -414,7 +416,7 @@ export function ZoneLegend({
           className="icon-ghost-btn"
           onClick={() => {
             clearThumbPreview();
-            setIsCollapsed(true);
+            onCollapsedChange(true);
           }}
           title="Hide sidebar"
           aria-label="Hide sidebar"
@@ -513,9 +515,11 @@ export function ZoneLegend({
                 placeholder={
                   floraScope === 'saved'
                     ? 'Filter your saved plants…'
-                    : hasZoneFilter
-                      ? 'Search within selected zones…'
-                      : 'Search any plant on Earth…'
+                    : selectedTaxon.id !== PLANTAE_ROOT_TAXON.id
+                      ? `Search within ${selectedTaxon.commonName}…`
+                      : hasZoneFilter
+                        ? 'Search within selected zones…'
+                        : 'Search any plant on Earth…'
                 }
                 value={plantQuery}
                 onChange={(e) => setPlantQuery(e.target.value)}
@@ -539,29 +543,17 @@ export function ZoneLegend({
 
             {floraScope === 'earth' ? (
               <>
-                <div
-                  className="biome-pills biome-pills--scroll"
-                  role="group"
-                  aria-label="Browse plant families"
-                >
-                  {WORLD_PLANT_FAMILIES.map((fam) => (
-                    <button
-                      key={fam.id}
-                      type="button"
-                      className={`biome-pill ${selectedFamily.id === fam.id ? 'is-active' : ''}`}
-                      onClick={() => setSelectedFamily(fam)}
-                    >
-                      {fam.label}
-                    </button>
-                  ))}
-                </div>
+                <BotanicalTaxonomyTree
+                  selectedTaxon={selectedTaxon}
+                  onSelectTaxon={setSelectedTaxon}
+                />
                 <div className="flora-region-row">
                   <span className="flora-region-label">
                     {earthLoading && earthResults.length === 0
                       ? hasZoneFilter
                         ? 'Finding plants in selected zones…'
                         : 'Querying Plantae index…'
-                      : `${selectedFamily.label} · ${
+                      : `${selectedTaxon.commonName} · ${
                           earthTotal > 0 ? `${earthTotal.toLocaleString()} species` : 'Live index'
                         }`}
                   </span>

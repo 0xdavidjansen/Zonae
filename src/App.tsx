@@ -32,6 +32,7 @@ export function App() {
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [leftTab, setLeftTab] = useState<LeftDrawerTab>('plants');
+  const [isDrawerCollapsed, setIsDrawerCollapsed] = useState(false);
   const [layerMode, setLayerMode] = useState<ClimateLayerMode>('koppen');
   const [tempUnit, setTempUnit] = useState<TemperatureUnit>('C');
 
@@ -355,6 +356,19 @@ export function App() {
       clearPlantSelection();
       setLayerMode(mode);
       setLeftTab('zones');
+      setIsDrawerCollapsed(false);
+      setLegendHoveredZoneId(null);
+      setSelectedZoneIds([zoneId]);
+    },
+    [clearPlantSelection]
+  );
+
+  const handleFilterPlantsForLocation = useCallback(
+    (mode: ClimateLayerMode, zoneId: number) => {
+      clearPlantSelection();
+      setLayerMode(mode);
+      setLeftTab('plants');
+      setIsDrawerCollapsed(false);
       setLegendHoveredZoneId(null);
       setSelectedZoneIds([zoneId]);
     },
@@ -423,6 +437,8 @@ export function App() {
               dataset={dataset}
               activeTab={leftTab}
               onTabChange={setLeftTab}
+              isCollapsed={isDrawerCollapsed}
+              onCollapsedChange={setIsDrawerCollapsed}
               layerMode={layerMode}
               tempUnit={tempUnit}
               coverage={dataset.coverage}
@@ -454,6 +470,7 @@ export function App() {
               loadingGlobalPlant={loadingGlobalPlant}
               pinnedLocation={pinnedLocation}
               focusedZoneId={focusedZoneId}
+              selectedZoneIds={selectedZoneIds}
               layerMode={layerMode}
               tempUnit={tempUnit}
               coverage={dataset.coverage}
@@ -463,6 +480,7 @@ export function App() {
               onLocatePlantOrigin={handleLocatePlantOrigin}
               onCloseLocation={() => setPinnedLocation(null)}
               onHighlightZoneGlobally={handleHighlightZoneGlobally}
+              onFilterPlantsForLocation={handleFilterPlantsForLocation}
               onClearZoneFocus={handleClearFilter}
             />
           </>

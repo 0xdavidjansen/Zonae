@@ -20,13 +20,12 @@ import {
   Heart,
 } from 'lucide-react';
 import { KOPPEN_BY_CODE, KOPPEN_BY_ID, KOPPEN_GROUPS } from '../data/koppenZones';
-import { ENCYCLOPEDIA_GROUPS, FLORA_BY_ID } from '../data/floraCatalog';
+import { ENCYCLOPEDIA_GROUPS } from '../data/floraCatalog';
 import { USDA_BY_ID } from '../data/usdaZones';
 import type { ClimateAtlasDataset, CoverageStats } from '../services/climateGridService';
 import type { GlobalPlantSearchResult } from '../services/globalFloraApi';
 import {
   evaluatePlantAtLocation,
-  findPlantsForLocation,
   findPlantsForZone,
   getPlantSuitabilityRange,
 } from '../services/plantCompatibilityService';
@@ -35,7 +34,7 @@ import type {
   ClimatePointData,
   TemperatureUnit,
 } from '../types/climate';
-import type { EncyclopediaGroup, PlantProfile } from '../types/plant';
+import type { PlantProfile } from '../types/plant';
 import { formatCoords, formatTemp, formatTempRange } from '../utils/temperature';
 
 interface InspectorPanelProps {
@@ -46,6 +45,7 @@ interface InspectorPanelProps {
   loadingGlobalPlant: GlobalPlantSearchResult | null;
   pinnedLocation: ClimatePointData | null;
   focusedZoneId: number | null;
+  selectedZoneIds: number[];
   layerMode: ClimateLayerMode;
   tempUnit: TemperatureUnit;
   coverage: CoverageStats;
@@ -55,6 +55,7 @@ interface InspectorPanelProps {
   onLocatePlantOrigin: (plant: PlantProfile) => void;
   onCloseLocation: () => void;
   onHighlightZoneGlobally: (mode: ClimateLayerMode, zoneId: number) => void;
+  onFilterPlantsForLocation: (mode: ClimateLayerMode, zoneId: number) => void;
   onClearZoneFocus: () => void;
 }
 
@@ -127,6 +128,7 @@ export function InspectorPanel({
   loadingGlobalPlant,
   pinnedLocation,
   focusedZoneId,
+  selectedZoneIds,
   layerMode,
   tempUnit,
   coverage,
@@ -136,25 +138,9 @@ export function InspectorPanel({
   onLocatePlantOrigin,
   onCloseLocation,
   onHighlightZoneGlobally,
+  onFilterPlantsForLocation,
   onClearZoneFocus,
 }: InspectorPanelProps) {
-  const [locGroupFilter, setLocGroupFilter] = useState<'all' | EncyclopediaGroup>('all');
-
-  const locationAssessments = useMemo(() => {
-    if (!pinnedLocation) return [];
-    return findPlantsForLocation(pinnedLocation);
-  }, [pinnedLocation]);
-
-  const filteredLocationPlants = useMemo(() => {
-    return locationAssessments.filter((a) => {
-      if (a.verdict === 'unlikely') return false;
-      const p = FLORA_BY_ID[a.plantId];
-      if (!p) return false;
-      if (locGroupFilter === 'all') return true;
-      return p.encyclopediaGroup === locGroupFilter;
-    });
-  }, [locGroupFilter, locationAssessments]);
-
   const zoneSignaturePlants = useMemo(() => {
     if (focusedZoneId === null) return [];
     return findPlantsForZone(layerMode, focusedZoneId);
@@ -556,7 +542,7 @@ export function InspectorPanel({
   }
 
   // =========================================================================
-  // Mode 2: Global Location Pinned (with Matching Flora!)
+  // Mode 2: Global Location Pinned
   // =========================================================================
   if (pinnedLocation) {
     const { koppen, usda, vitals, lat, lon, countryName, nearestCityName } = pinnedLocation;
@@ -564,8 +550,11 @@ export function InspectorPanel({
     const title = nearestCityName || countryName || 'Selected Location';
     const subtitle = nearestCityName && countryName ? countryName : formatCoords(lat, lon);
 
-    const thrivingCount = locationAssessments.filter((a) => a.verdict === 'thrives').length;
-    const careCount = locationAssessments.filter((a) => a.verdict === 'survives-with-care').length;
+    const activeFilterZoneId = layerMode === 'koppen' ? koppen.id : usda.id;
+    const activeFilterZoneLabel = layerMode === 'koppen' ? koppen.code : `USDA ${usda.code}`;
+    const activeFilterZoneColor = layerMode === 'koppen' ? koppen.color : usda.color;
+    const isFilteringThisZone =
+      selectedZoneIds.length === 1 && selectedZoneIds[0] === activeFilterZoneId;
 
     return (
       <aside
@@ -687,79 +676,31 @@ export function InspectorPanel({
           </dl>
         </div>
 
-        {/* Live Matching Flora */}
+        {/* Filter Global Flora by This Location's Climate Zone */}
         <div className="inspector-section">
-          <div className="section-label-row">
-            <h3 className="section-label">Plants That Grow Here</h3>
-            <span className="flora-match-summary">
-              <strong>{thrivingCount}</strong> thrive · {careCount} with care
+          <button
+            type="button"
+            id="filter-location-plants-btn"
+            className={`location-filter-btn ${isFilteringThisZone ? 'is-active' : ''}`}
+            onClick={() => onFilterPlantsForLocation(layerMode, activeFilterZoneId)}
+          >
+            <span className="location-filter-btn__left">
+              <Sprout size={15} />
+              <span>
+                {isFilteringThisZone
+                  ? `Filtering flora for ${activeFilterZoneLabel}`
+                  : 'Filter plants that grow here'}
+              </span>
             </span>
-          </div>
-
-          {thrivingCount + careCount > 0 ? (
-            <>
-              <div className="mini-filter-row" role="group" aria-label="Filter matching plants">
-                <button
-                  type="button"
-                  className={`mini-chip ${locGroupFilter === 'all' ? 'is-active' : ''}`}
-                  onClick={() => setLocGroupFilter('all')}
-                >
-                  All
-                </button>
-                {ENCYCLOPEDIA_GROUPS.map((g) => (
-                  <button
-                    key={g.id}
-                    type="button"
-                    className={`mini-chip ${locGroupFilter === g.id ? 'is-active' : ''}`}
-                    onClick={() => setLocGroupFilter(g.id)}
-                  >
-                    {g.shortLabel}
-                  </button>
-                ))}
-              </div>
-
-              <div className="matched-plants-list">
-                {filteredLocationPlants.length === 0 ? (
-                  <div className="matched-plants-empty">
-                    No plants in this category match this climate. Try “All”.
-                  </div>
-                ) : (
-                  filteredLocationPlants.slice(0, 14).map((assessment) => {
-                    const plant = FLORA_BY_ID[assessment.plantId];
-                    if (!plant) return null;
-                    return (
-                      <button
-                        key={plant.id}
-                        type="button"
-                        className="matched-plant-row"
-                        onClick={() => onSelectPlant(plant.id)}
-                      >
-                        <span
-                          className="flora-swatch"
-                          style={{ backgroundColor: plant.accentColor }}
-                          aria-hidden="true"
-                        />
-                        <div className="matched-plant-row__info">
-                          <span className="matched-plant-row__name">{plant.commonName}</span>
-                          <span className="matched-plant-row__meta">
-                            <em>{plant.scientificName}</em> · {plant.originRegion}
-                          </span>
-                        </div>
-                        <span className={`verdict-pill verdict-pill--${assessment.verdict}`}>
-                          {assessment.verdict === 'thrives' ? 'Thrives' : 'Care'}
-                        </span>
-                      </button>
-                    );
-                  })
-                )}
-              </div>
-            </>
-          ) : (
-            <div className="matched-plants-empty">
-              Extreme conditions here (USDA {usda.code}) require specialized polar/alpine flora or
-              indoor greenhouse cultivation.
-            </div>
-          )}
+            <span className="location-filter-btn__badge">
+              <span
+                className="swatch-dot"
+                style={{ backgroundColor: activeFilterZoneColor }}
+                aria-hidden="true"
+              />
+              <span>{activeFilterZoneLabel}</span>
+            </span>
+          </button>
         </div>
 
         {/* Botanical & Growing Profile */}

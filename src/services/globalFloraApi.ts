@@ -40,32 +40,62 @@ export interface GlobalPlantSearchResult {
   verifiedUsdaRange?: string;
 }
 
-export interface WorldPlantFamilyFilter {
-  id: string;
-  label: string;
-  scientificTaxon: string;
-  fallbackTaxonId?: number;
+export type BotanicalRank =
+  | 'kingdom'
+  | 'phylum'
+  | 'subphylum'
+  | 'class'
+  | 'order'
+  | 'family'
+  | 'genus';
+
+export interface BotanicalTaxonNode {
+  id: number;
+  name: string;
+  commonName: string;
+  rank: BotanicalRank;
+  childRank: BotanicalRank | null;
 }
 
-/** Curated major botanical lineages covering Earth's plant kingdom for browsing */
-export const WORLD_PLANT_FAMILIES: WorldPlantFamilyFilter[] = [
-  { id: 'all-plantae', label: 'All Plants', scientificTaxon: 'Plantae', fallbackTaxonId: 47126 },
-  { id: 'trees-oaks', label: 'Oaks & Beeches', scientificTaxon: 'Fagaceae' },
-  { id: 'proteaceae', label: 'Proteas', scientificTaxon: 'Proteaceae' },
-  { id: 'orchidaceae', label: 'Orchids', scientificTaxon: 'Orchidaceae' },
-  { id: 'cactaceae', label: 'Cacti', scientificTaxon: 'Cactaceae' },
-  { id: 'asphodelaceae', label: 'Aloes', scientificTaxon: 'Asphodelaceae' },
-  { id: 'pinaceae', label: 'Pines & Firs', scientificTaxon: 'Pinaceae' },
-  { id: 'arecaceae', label: 'Palms', scientificTaxon: 'Arecaceae' },
-  { id: 'rosaceae', label: 'Roses & Fruits', scientificTaxon: 'Rosaceae' },
-  { id: 'asteraceae', label: 'Daisies', scientificTaxon: 'Asteraceae' },
-  { id: 'fabaceae', label: 'Acacias & Peas', scientificTaxon: 'Fabaceae' },
-  { id: 'lamiaceae', label: 'Mints & Herbs', scientificTaxon: 'Lamiaceae' },
-  { id: 'polypodiales', label: 'Ferns', scientificTaxon: 'Polypodiales' },
-  { id: 'poaceae', label: 'Grasses & Bamboo', scientificTaxon: 'Poaceae' },
-  { id: 'ericaceae', label: 'Heaths & Rhodos', scientificTaxon: 'Ericaceae' },
-  { id: 'carnivorous', label: 'Sundews', scientificTaxon: 'Droseraceae' },
+export const PLANTAE_ROOT_TAXON: BotanicalTaxonNode = {
+  id: 47126,
+  name: 'Plantae',
+  commonName: 'All Plants',
+  rank: 'kingdom',
+  childRank: 'phylum',
+};
+
+/** Official top-level botanical divisions of Land Plants (Embryophyta) matching APG IV / PPG I */
+export const LAND_PLANT_DIVISIONS: BotanicalTaxonNode[] = [
+  { id: 47125, name: 'Angiospermae', commonName: 'Flowering Plants', rank: 'subphylum', childRank: 'class' },
+  { id: 136329, name: 'Pinopsida', commonName: 'Conifers', rank: 'class', childRank: 'order' },
+  { id: 121943, name: 'Polypodiopsida', commonName: 'Ferns & Horsetails', rank: 'class', childRank: 'order' },
+  { id: 311249, name: 'Bryophyta', commonName: 'Mosses', rank: 'phylum', childRank: 'class' },
+  { id: 64615, name: 'Marchantiophyta', commonName: 'Liverworts', rank: 'phylum', childRank: 'class' },
+  { id: 47623, name: 'Lycopodiopsida', commonName: 'Clubmosses & Spikemosses', rank: 'class', childRank: 'order' },
+  { id: 136336, name: 'Cycadopsida', commonName: 'Cycads', rank: 'class', childRank: 'order' },
+  { id: 151882, name: 'Ginkgoopsida', commonName: 'Ginkgos', rank: 'class', childRank: 'order' },
+  { id: 151883, name: 'Gnetopsida', commonName: 'Gnetophytes', rank: 'class', childRank: 'order' },
+  { id: 56327, name: 'Anthocerotophyta', commonName: 'Hornworts', rank: 'phylum', childRank: 'class' },
 ];
+
+function getNextBotanicalRank(rank: BotanicalRank): BotanicalRank | null {
+  switch (rank) {
+    case 'kingdom':
+      return 'phylum';
+    case 'phylum':
+    case 'subphylum':
+      return 'class';
+    case 'class':
+      return 'order';
+    case 'order':
+      return 'family';
+    case 'family':
+      return 'genus';
+    case 'genus':
+      return null;
+  }
+}
 
 interface INatTaxonRaw {
   id: number;
@@ -123,7 +153,10 @@ interface CompactPersistedEnvelope {
 const ENVELOPE_STORAGE_KEY = 'zonae:climate-envelopes:v1';
 const MAX_PERSISTED_ENVELOPES = 1200;
 
-const familyTaxonIdCache = new Map<string, number>([['Plantae', 47126]]);
+const taxonomyChildrenCache = new Map<
+  string,
+  { items: BotanicalTaxonNode[]; total: number }
+>();
 const hydratedPlantCache = new Map<string, PlantProfile>();
 const envelopeCache = new Map<string, InferredClimateEnvelope>();
 const compactEnvelopeCache = new Map<string, CompactPersistedEnvelope>();
@@ -211,31 +244,65 @@ function mapInatTaxon(t: INatTaxonRaw): GlobalPlantSearchResult {
 }
 
 /**
- * Resolves a botanical family/order scientific name to its iNaturalist taxon ID (cached).
+ * Fetches official child taxa at the next botanical rank (class -> order -> family -> genus)
+ * directly from iNaturalist's APG IV / PPG I taxonomy tree, ordered by observations_count.
  */
-async function resolveFamilyTaxonId(
-  family: WorldPlantFamilyFilter,
-  signal?: AbortSignal
-): Promise<number> {
-  const cached = familyTaxonIdCache.get(family.scientificTaxon);
-  if (cached) return cached;
-  if (family.fallbackTaxonId) {
-    familyTaxonIdCache.set(family.scientificTaxon, family.fallbackTaxonId);
-    return family.fallbackTaxonId;
+export async function fetchBotanicalChildren(
+  parentId: number,
+  childRank: BotanicalRank,
+  options?: { page?: number; perPage?: number; signal?: AbortSignal }
+): Promise<{ items: BotanicalTaxonNode[]; total: number; hasMore: boolean }> {
+  const page = options?.page ?? 1;
+  const perPage = options?.perPage ?? 18;
+  const cacheKey = `${parentId}:${childRank}:${page}:${perPage}`;
+
+  const cached = taxonomyChildrenCache.get(cacheKey);
+  if (cached) {
+    return {
+      items: cached.items,
+      total: cached.total,
+      hasMore: page * perPage < cached.total,
+    };
   }
 
-  const url = `https://api.inaturalist.org/v1/taxa?q=${encodeURIComponent(
-    family.scientificTaxon
-  )}&iconic_taxa=Plantae&is_active=true&per_page=10`;
-  const res = await fetch(url, { signal });
-  if (!res.ok) return 47126;
-  const json = (await res.json()) as { results?: INatTaxonRaw[] };
-  const exact = json.results?.find(
-    (r) => r.name.toLowerCase() === family.scientificTaxon.toLowerCase()
-  );
-  const id = exact?.id ?? json.results?.[0]?.id ?? 47126;
-  familyTaxonIdCache.set(family.scientificTaxon, id);
-  return id;
+  const params = new URLSearchParams({
+    taxon_id: String(parentId),
+    rank: childRank,
+    is_active: 'true',
+    order_by: 'observations_count',
+    page: String(page),
+    per_page: String(perPage),
+  });
+
+  const res = await fetch(`https://api.inaturalist.org/v1/taxa?${params.toString()}`, {
+    signal: options?.signal,
+  });
+  if (!res.ok) {
+    throw new Error(`Unable to load ${childRank} list (HTTP ${res.status})`);
+  }
+
+  const json = (await res.json()) as {
+    total_results?: number;
+    results?: INatTaxonRaw[];
+  };
+
+  const nextRank = getNextBotanicalRank(childRank);
+  const items: BotanicalTaxonNode[] = (json.results ?? []).map((t) => ({
+    id: t.id,
+    name: t.name,
+    commonName: t.preferred_common_name ? titleCase(t.preferred_common_name) : t.name,
+    rank: childRank,
+    childRank: nextRank,
+  }));
+
+  const total = json.total_results ?? items.length;
+  taxonomyChildrenCache.set(cacheKey, { items, total });
+
+  return {
+    items,
+    total,
+    hasMore: page * perPage < total,
+  };
 }
 
 /** Extra ecological hotspots ensuring every Köppen & USDA zone has a rich sampling anchor */
@@ -582,7 +649,7 @@ function envelopeMatchesZoneFilter(
 export async function searchAllEarthPlants(
   query: string,
   options?: {
-    family?: WorldPlantFamilyFilter;
+    taxonId?: number;
     page?: number;
     perPage?: number;
     signal?: AbortSignal;
@@ -599,6 +666,7 @@ export async function searchAllEarthPlants(
   const perPage = options?.perPage ?? 20;
   const signal = options?.signal;
   const zoneFilter = options?.zoneFilter;
+  const activeTaxonId = options?.taxonId ?? PLANTAE_ROOT_TAXON.id;
 
   // Zone-filtered mode:
   //  - If user typed a search query (`trimmed`), search ALL matching taxa globally first,
@@ -607,17 +675,12 @@ export async function searchAllEarthPlants(
   //  - If browsing with no search query, sample strict interior circles of the selected zones
   //    and strictly verify each candidate's climate range.
   if (zoneFilter && zoneFilter.zoneIds.length > 0) {
-    const familyTaxonId =
-      options?.family && options.family.id !== 'all-plantae'
-        ? await resolveFamilyTaxonId(options.family, signal)
-        : 47126;
-
     let candidates: GlobalPlantSearchResult[] = [];
     let rawTotal = 0;
     let hasMoreRaw = false;
 
     if (trimmed) {
-      // Search global Plantae taxa matching the text query (+ optional family), then verify zones
+      // Search global Plantae taxa matching the text query (+ optional taxon branch), then verify zones
       const searchPerPage = 28;
       const params = new URLSearchParams({
         iconic_taxa: 'Plantae',
@@ -628,8 +691,8 @@ export async function searchAllEarthPlants(
         per_page: String(searchPerPage),
         order_by: 'observations_count',
       });
-      if (familyTaxonId !== 47126) {
-        params.set('taxon_id', String(familyTaxonId));
+      if (activeTaxonId !== PLANTAE_ROOT_TAXON.id) {
+        params.set('taxon_id', String(activeTaxonId));
       }
 
       const inatRes = await fetch(`https://api.inaturalist.org/v1/taxa?${params.toString()}`, {
@@ -644,8 +707,8 @@ export async function searchAllEarthPlants(
         candidates = (json.results ?? []).map(mapInatTaxon);
       }
 
-      // Supplement rare queries from GBIF Backbone
-      if (candidates.length < 4 && page === 1 && !signal?.aborted) {
+      // Supplement rare queries from GBIF Backbone (when searching all Plantae)
+      if (activeTaxonId === PLANTAE_ROOT_TAXON.id && candidates.length < 4 && page === 1 && !signal?.aborted) {
         try {
           const gbifRes = await fetch(
             `https://api.gbif.org/v1/species/search?q=${encodeURIComponent(
@@ -710,7 +773,7 @@ export async function searchAllEarthPlants(
       const fetches = circles.map(async (circle) => {
         const params = new URLSearchParams({
           iconic_taxa: 'Plantae',
-          taxon_id: String(familyTaxonId),
+          taxon_id: String(activeTaxonId),
           verifiable: 'true',
           quality_grade: 'research',
           lat: circle.lat.toFixed(3),
@@ -849,11 +912,10 @@ export async function searchAllEarthPlants(
     params.set('q', trimmed);
   }
 
-  if (options?.family && options.family.id !== 'all-plantae') {
-    const taxonId = await resolveFamilyTaxonId(options.family, signal);
-    params.set('taxon_id', String(taxonId));
+  if (activeTaxonId !== PLANTAE_ROOT_TAXON.id) {
+    params.set('taxon_id', String(activeTaxonId));
   } else if (!trimmed) {
-    params.set('taxon_id', '47126');
+    params.set('taxon_id', String(PLANTAE_ROOT_TAXON.id));
   }
 
   const inatUrl = `https://api.inaturalist.org/v1/taxa?${params.toString()}`;
@@ -872,7 +934,7 @@ export async function searchAllEarthPlants(
   }
 
   // If searching for a rare botanical name not yet indexed in iNaturalist, fall back to GBIF (~400k+ Plantae)
-  if (trimmed && results.length < 4 && page === 1) {
+  if (activeTaxonId === PLANTAE_ROOT_TAXON.id && trimmed && results.length < 4 && page === 1) {
     try {
       const gbifUrl = `https://api.gbif.org/v1/species/search?q=${encodeURIComponent(
         trimmed
