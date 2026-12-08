@@ -22,6 +22,14 @@ import type {
  * global climate & hardiness envelope directly from wild observations.
  */
 
+export interface LocationClimateFilter {
+  label: string;
+  lat: number;
+  lon: number;
+  koppenId: number;
+  usdaId: number;
+}
+
 export interface GlobalPlantSearchResult {
   id: string;
   inatId?: number;
@@ -150,7 +158,8 @@ interface CompactPersistedEnvelope {
   lon: number;
 }
 
-const ENVELOPE_STORAGE_KEY = 'zonae:climate-envelopes:v1';
+const ENVELOPE_STORAGE_KEY = 'zonae:climate-envelopes:v2';
+const LEGACY_ENVELOPE_STORAGE_KEY = 'zonae:climate-envelopes:v1';
 const MAX_PERSISTED_ENVELOPES = 1200;
 
 const taxonomyChildrenCache = new Map<
@@ -169,6 +178,7 @@ const photoCache = new Map<
 (() => {
   if (typeof window === 'undefined') return;
   try {
+    window.localStorage.removeItem(LEGACY_ENVELOPE_STORAGE_KEY);
     const raw = window.localStorage.getItem(ENVELOPE_STORAGE_KEY);
     if (!raw) return;
     const parsed = JSON.parse(raw) as Record<string, CompactPersistedEnvelope>;
@@ -362,7 +372,7 @@ interface ZoneSampleCircle {
   radiusKm: number;
 }
 
-const zoneSampleCache = new WeakMap<ClimateAtlasDataset, Map<string, ZoneSampleCircle>>();
+const zoneSampleCache = new WeakMap<ClimateAtlasDataset, Map<string, ZoneSampleCircle[]>>();
 
 function countMatchingNeighborhood(
   grid: Uint8Array,
@@ -384,14 +394,16 @@ function countMatchingNeighborhood(
 }
 
 /**
- * Finds a tight, biodiversity-rich interior sampling circle strictly inside
- * a specific Köppen or USDA zone so neighboring zones don't bleed in.
+ * Finds up to `maxCircles` geographically diverse, tight interior sampling circles
+ * strictly inside a specific Köppen or USDA zone so multiple continents/regions are
+ * represented without neighboring zones bleeding in.
  */
-function findSampleCircleForZone(
+function findSampleCirclesForZone(
   dataset: ClimateAtlasDataset,
   mode: ClimateLayerMode,
-  zoneId: number
-): ZoneSampleCircle | null {
+  zoneId: number,
+  maxCircles = 3
+): ZoneSampleCircle[] {
   let cache = zoneSampleCache.get(dataset);
   if (!cache) {
     cache = new Map();
@@ -399,38 +411,47 @@ function findSampleCircleForZone(
   }
   const key = `${mode}:${zoneId}`;
   const cached = cache.get(key);
-  if (cached) return cached;
+  if (cached) return cached.slice(0, maxCircles);
 
   const grid = mode === 'koppen' ? dataset.koppenGrid : dataset.usdaGrid;
 
-  // 1. Check high-biodiversity anchors, preferring anchors well inside the zone (3x3 purity)
+  // 1. Gather all biodiversity-rich anchors inside this zone and rank by 3x3 interior purity
   const candidates = [
     ...ECOLOGICAL_ANCHORS,
     ...REFERENCE_CITIES.map((c) => ({ lat: c.lat, lon: c.lon })),
   ];
 
-  let bestAnchor: { lat: number; lon: number; purity: number } | null = null;
+  const scored: Array<{ lat: number; lon: number; purity: number }> = [];
   for (const pt of candidates) {
     const gx = Math.min(GRID_W - 1, Math.max(0, Math.floor((pt.lon + 180) * 4)));
     const gy = Math.min(GRID_H - 1, Math.max(0, Math.floor((90 - pt.lat) * 4)));
     if (grid[gy * GRID_W + gx] !== zoneId) continue;
 
     const purity = countMatchingNeighborhood(grid, gx, gy, zoneId);
-    if (!bestAnchor || purity > bestAnchor.purity) {
-      bestAnchor = { lat: pt.lat, lon: pt.lon, purity };
-      if (purity === 9) break;
-    }
+    scored.push({ lat: pt.lat, lon: pt.lon, purity });
   }
 
-  if (bestAnchor) {
-    const sample: ZoneSampleCircle = {
+  scored.sort((a, b) => b.purity - a.purity);
+
+  const picked: ZoneSampleCircle[] = [];
+  for (const pt of scored) {
+    if (picked.length >= 3) break;
+    // Keep sampling circles geographically spread out (at least ~12° apart)
+    const tooClose = picked.some(
+      (p) => Math.abs(p.lat - pt.lat) < 10 && Math.abs(p.lng - pt.lon) < 12
+    );
+    if (tooClose) continue;
+    picked.push({
       zoneId,
-      lat: bestAnchor.lat,
-      lng: bestAnchor.lon,
-      radiusKm: bestAnchor.purity >= 7 ? 32 : 20,
-    };
-    cache.set(key, sample);
-    return sample;
+      lat: pt.lat,
+      lng: pt.lon,
+      radiusKm: pt.purity >= 7 ? 32 : 20,
+    });
+  }
+
+  if (picked.length > 0) {
+    cache.set(key, picked);
+    return picked.slice(0, maxCircles);
   }
 
   // 2. Fallback: scan the 0.25° global grid for an interior land cell matching this zoneId
@@ -454,17 +475,20 @@ function findSampleCircleForZone(
   }
 
   if (bestPurity >= 0) {
-    const sample: ZoneSampleCircle = {
-      zoneId,
-      lat: bestLat,
-      lng: bestLon,
-      radiusKm: bestPurity >= 7 ? 55 : 30,
-    };
-    cache.set(key, sample);
-    return sample;
+    const fallback: ZoneSampleCircle[] = [
+      {
+        zoneId,
+        lat: bestLat,
+        lng: bestLon,
+        radiusKm: bestPurity >= 7 ? 55 : 30,
+      },
+    ];
+    cache.set(key, fallback);
+    return fallback.slice(0, maxCircles);
   }
 
-  return null;
+  cache.set(key, []);
+  return [];
 }
 
 /**
@@ -489,22 +513,29 @@ async function getOrInferClimateEnvelope(
   }
 
   const rawPoints: WildObservationPoint[] = [];
-  const gbifLimit = options?.needCoordinates ? 200 : 100;
+  const gbifLimit = 120;
 
-  // 1. Primary: GBIF occurrence search (fast, lightweight 100-point sample for verification)
+  // 1. Primary: GBIF occurrence search (consistent sample for both filtering & monograph; excludes greenhouse/fossil records)
   try {
     const gbifUrl = item.gbifKey
-      ? `https://api.gbif.org/v1/occurrence/search?taxonKey=${item.gbifKey}&hasCoordinate=true&hasGeospatialIssue=false&limit=${gbifLimit}`
+      ? `https://api.gbif.org/v1/occurrence/search?taxonKey=${item.gbifKey}&hasCoordinate=true&hasGeospatialIssue=false&occurrenceStatus=PRESENT&limit=${gbifLimit}`
       : `https://api.gbif.org/v1/occurrence/search?scientificName=${encodeURIComponent(
           item.scientificName
-        )}&kingdomKey=6&hasCoordinate=true&hasGeospatialIssue=false&limit=${gbifLimit}`;
+        )}&kingdomKey=6&hasCoordinate=true&hasGeospatialIssue=false&occurrenceStatus=PRESENT&limit=${gbifLimit}`;
 
     const occRes = await fetch(gbifUrl, { signal });
     if (occRes.ok) {
       const occJson = (await occRes.json()) as {
-        results?: Array<{ decimalLatitude?: number; decimalLongitude?: number }>;
+        results?: Array<{
+          decimalLatitude?: number;
+          decimalLongitude?: number;
+          basisOfRecord?: string;
+        }>;
       };
       for (const r of occJson.results ?? []) {
+        if (r.basisOfRecord === 'LIVING_SPECIMEN' || r.basisOfRecord === 'FOSSIL_SPECIMEN') {
+          continue;
+        }
         if (typeof r.decimalLatitude === 'number' && typeof r.decimalLongitude === 'number') {
           rawPoints.push({ lat: r.decimalLatitude, lon: r.decimalLongitude });
         }
@@ -568,20 +599,27 @@ async function getOrInferClimateEnvelope(
   let tolerableKoppenCodes: KoppenCode[] = [];
 
   if (sampleCount > 0) {
-    const pLow = usdaSamples[Math.floor(sampleCount * 0.06)];
-    const pHigh = usdaSamples[Math.min(sampleCount - 1, Math.floor(sampleCount * 0.94))];
+    const pLow = usdaSamples[Math.floor(sampleCount * 0.08)];
+    const pHigh = usdaSamples[Math.min(sampleCount - 1, Math.floor(sampleCount * 0.92))];
     minUsdaId = Math.max(1, pLow);
     maxUsdaId = Math.min(26, Math.max(minUsdaId, pHigh));
 
     const sortedKoppen = Array.from(koppenCounts.entries()).sort((a, b) => b[1] - a[1]);
+    // Never allow a single stray/border observation (count === 1) to add a Köppen zone
+    const minZoneCells = sampleCount >= 20 ? 3 : 2;
     preferredKoppenCodes = sortedKoppen
-      .filter(([, count], idx) => idx === 0 || count / sampleCount >= 0.07)
+      .filter(
+        ([, count], idx) =>
+          idx === 0 || (count >= minZoneCells && count / sampleCount >= 0.08)
+      )
       .slice(0, 6)
       .map(([code]) => code);
     tolerableKoppenCodes = sortedKoppen
       .filter(
         ([code, count]) =>
-          !preferredKoppenCodes.includes(code) && count / sampleCount >= 0.025
+          !preferredKoppenCodes.includes(code) &&
+          count >= minZoneCells &&
+          count / sampleCount >= 0.04
       )
       .slice(0, 5)
       .map(([code]) => code);
@@ -628,9 +666,22 @@ async function getOrInferClimateEnvelope(
 function envelopeMatchesZoneFilter(
   env: InferredClimateEnvelope,
   mode: ClimateLayerMode,
-  selectedZoneIds: number[]
+  selectedZoneIds: number[],
+  locationFilter?: LocationClimateFilter
 ): boolean {
   if (env.sampleCount === 0) return false;
+
+  // When filtering for a specific city/location, require BOTH its Köppen climate AND its USDA hardiness
+  // so frost-tender tropical/subtropical plants (e.g. Cfb + USDA 10b cycads) never appear in cold Cfb cities!
+  if (locationFilter) {
+    const inHardiness =
+      locationFilter.usdaId >= env.minUsdaId && locationFilter.usdaId <= env.maxUsdaId;
+    if (!inHardiness) return false;
+    const kCode = KOPPEN_BY_ID[locationFilter.koppenId]?.code;
+    if (!kCode) return false;
+    return env.preferredKoppenCodes.includes(kCode) || env.tolerableKoppenCodes.includes(kCode);
+  }
+
   if (mode === 'usda') {
     return selectedZoneIds.some((zId) => zId >= env.minUsdaId && zId <= env.maxUsdaId);
   }
@@ -643,7 +694,7 @@ function envelopeMatchesZoneFilter(
 
 /**
  * Searches ALL ~400,000+ known plant species on Earth, strictly filtered to species whose
- * empirical USDA / Köppen climate envelope overlaps the user's selected zone(s).
+ * empirical USDA / Köppen climate envelope overlaps the user's selected zone(s) or city.
  * Supports progressive streaming via `onProgress` so verified plants appear in ~0.5s!
  */
 export async function searchAllEarthPlants(
@@ -652,18 +703,21 @@ export async function searchAllEarthPlants(
     taxonId?: number;
     page?: number;
     perPage?: number;
+    excludeIds?: ReadonlySet<string>;
     signal?: AbortSignal;
     onProgress?: (partialResults: GlobalPlantSearchResult[], totalResults: number) => void;
     zoneFilter?: {
       dataset: ClimateAtlasDataset;
       mode: ClimateLayerMode;
       zoneIds: number[];
+      locationFilter?: LocationClimateFilter;
     };
   }
 ): Promise<{ results: GlobalPlantSearchResult[]; totalResults: number; hasMore: boolean }> {
   const trimmed = query.trim();
   const page = options?.page ?? 1;
   const perPage = options?.perPage ?? 20;
+  const excludeIds = options?.excludeIds;
   const signal = options?.signal;
   const zoneFilter = options?.zoneFilter;
   const activeTaxonId = options?.taxonId ?? PLANTAE_ROOT_TAXON.id;
@@ -748,7 +802,10 @@ export async function searchAllEarthPlants(
 
       hasMoreRaw = page * searchPerPage < Math.min(rawTotal, 5000);
     } else {
-      // Browse mode (no text query): sample strict interior circles inside the selected zones
+      // Browse mode (no text query): sample diverse interior circles across selected zones,
+      // AND when browsing a specific botanical taxon (e.g. Clubmosses, Ginkgos, Roses) or if
+      // local circles are sparse, also include globally observed species from that taxon so
+      // niche/forest/montane lineages are never missed by urban sampling circles.
       const selectedIds = zoneFilter.zoneIds;
       const sampledIds: number[] = [];
       if (selectedIds.length <= 4) {
@@ -760,17 +817,46 @@ export async function searchAllEarthPlants(
         }
       }
 
-      const circles = sampledIds
-        .map((zId) => findSampleCircleForZone(zoneFilter.dataset, zoneFilter.mode, zId))
-        .filter((c): c is ZoneSampleCircle => c !== null);
+      const circlesPerZone = sampledIds.length === 1 ? 3 : sampledIds.length === 2 ? 2 : 1;
+      const baseCircles = sampledIds.flatMap((zId) =>
+        findSampleCirclesForZone(zoneFilter.dataset, zoneFilter.mode, zId, circlesPerZone)
+      );
+      const circles: ZoneSampleCircle[] = zoneFilter.locationFilter
+        ? [
+            {
+              zoneId:
+                zoneFilter.mode === 'koppen'
+                  ? zoneFilter.locationFilter.koppenId
+                  : zoneFilter.locationFilter.usdaId,
+              lat: zoneFilter.locationFilter.lat,
+              lng: zoneFilter.locationFilter.lon,
+              radiusKm: 45,
+            },
+            ...baseCircles
+              .filter((c) => {
+                // Keep only additional circles whose climate also matches the city's partner axis
+                const pt = getClimateAt(zoneFilter.dataset, c.lat, c.lng, {
+                  includeCountry: false,
+                  snapCoastal: true,
+                });
+                if (!pt) return false;
+                return (
+                  pt.koppen.id === zoneFilter.locationFilter!.koppenId &&
+                  Math.abs(pt.usda.id - zoneFilter.locationFilter!.usdaId) <= 1
+                );
+              })
+              .slice(0, 2),
+          ]
+        : baseCircles;
 
-      if (circles.length === 0) {
-        return { results: [], totalResults: 0, hasMore: false };
-      }
+      const isSubTaxon = activeTaxonId !== PLANTAE_ROOT_TAXON.id;
+      const candidateTarget = isSubTaxon
+        ? Math.max(perPage + 18, 40)
+        : Math.min(34, Math.max(perPage + 8, 28));
+      const perCircle =
+        circles.length > 0 ? Math.max(10, Math.ceil(candidateTarget / circles.length) + 3) : 0;
 
-      const candidateTarget = Math.min(32, Math.max(perPage + 8, 26));
-      const perCircle = Math.max(10, Math.ceil(candidateTarget / circles.length) + 3);
-      const fetches = circles.map(async (circle) => {
+      const circleFetches = circles.map(async (circle) => {
         const params = new URLSearchParams({
           iconic_taxa: 'Plantae',
           taxon_id: String(activeTaxonId),
@@ -798,7 +884,40 @@ export async function searchAllEarthPlants(
         };
       });
 
-      const settled = await Promise.all(fetches);
+      // Run global taxon species query in parallel when filtering a specific botanical branch
+      // so specialized lineages (Clubmosses, Ginkgos, Cycads, Roses, etc.) are always found!
+      const globalTaxonPerPage = 36;
+      const globalTaxonPromise = isSubTaxon
+        ? (async () => {
+            const tParams = new URLSearchParams({
+              iconic_taxa: 'Plantae',
+              taxon_id: String(activeTaxonId),
+              rank: 'species',
+              is_active: 'true',
+              order_by: 'observations_count',
+              page: String(page),
+              per_page: String(globalTaxonPerPage),
+            });
+            const res = await fetch(
+              `https://api.inaturalist.org/v1/taxa?${tParams.toString()}`,
+              { signal }
+            );
+            if (!res.ok) return { total: 0, items: [] as GlobalPlantSearchResult[] };
+            const json = (await res.json()) as {
+              total_results?: number;
+              results?: INatTaxonRaw[];
+            };
+            return {
+              total: json.total_results ?? 0,
+              items: (json.results ?? []).map(mapInatTaxon),
+            };
+          })()
+        : Promise.resolve({ total: 0, items: [] as GlobalPlantSearchResult[] });
+
+      const [settled, globalTaxonRes] = await Promise.all([
+        Promise.all(circleFetches),
+        globalTaxonPromise,
+      ]);
       if (signal?.aborted) {
         return { results: [], totalResults: 0, hasMore: false };
       }
@@ -829,12 +948,37 @@ export async function searchAllEarthPlants(
         }
       }
 
-      candidates = orderedIds.map((id) => mergedMap.get(id)!).slice(0, candidateTarget);
-      hasMoreRaw = page * perCircle < Math.min(rawTotal, 5000);
+      // Append global taxon candidates (deduplicated) so non-urban/regional species aren't missed
+      for (const item of globalTaxonRes.items) {
+        if (item.inatId && !mergedMap.has(item.inatId)) {
+          mergedMap.set(item.inatId, item);
+          orderedIds.push(item.inatId);
+        }
+      }
+
+      const allMerged = orderedIds.map((id) => mergedMap.get(id)!);
+      const filteredNew = excludeIds
+        ? allMerged.filter((item) => !excludeIds.has(item.id))
+        : allMerged;
+      candidates = filteredNew.slice(0, candidateTarget);
+      const hasMoreCircles = perCircle > 0 && page * perCircle < Math.min(rawTotal, 5000);
+      const hasMoreGlobalTaxon =
+        isSubTaxon && page * globalTaxonPerPage < Math.min(globalTaxonRes.total, 5000);
+      hasMoreRaw = hasMoreCircles || hasMoreGlobalTaxon;
+      if (isSubTaxon && globalTaxonRes.total > 0) {
+        rawTotal = Math.max(rawTotal, Math.min(globalTaxonRes.total, allMerged.length));
+      }
     }
 
-    if (signal?.aborted || candidates.length === 0) {
+    if (excludeIds && trimmed) {
+      candidates = candidates.filter((item) => !excludeIds.has(item.id));
+    }
+
+    if (signal?.aborted) {
       return { results: [], totalResults: 0, hasMore: false };
+    }
+    if (candidates.length === 0) {
+      return { results: [], totalResults: rawTotal, hasMore: hasMoreRaw };
     }
 
     // Stream verified plants progressively with 10x concurrency + early stop at `perPage`
@@ -865,7 +1009,14 @@ export async function searchAllEarthPlants(
           needCoordinates: false,
         });
         if (signal?.aborted) return;
-        if (envelopeMatchesZoneFilter(env, zoneFilter.mode, zoneFilter.zoneIds)) {
+        if (
+          envelopeMatchesZoneFilter(
+            env,
+            zoneFilter.mode,
+            zoneFilter.zoneIds,
+            zoneFilter.locationFilter
+          )
+        ) {
           verifiedSlots[idx] = {
             ...cand,
             verifiedUsdaRange: `${env.minUsdaCode}–${env.maxUsdaCode}`,
@@ -893,7 +1044,10 @@ export async function searchAllEarthPlants(
 
     return {
       results: finalResults,
-      totalResults: trimmed ? finalResults.length : rawTotal,
+      totalResults:
+        trimmed || activeTaxonId !== PLANTAE_ROOT_TAXON.id
+          ? Math.max(finalResults.length, hasMoreRaw ? rawTotal : finalResults.length)
+          : rawTotal,
       hasMore: hasMoreRaw,
     };
   }

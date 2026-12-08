@@ -12,6 +12,7 @@ import {
   getCachedPlantPhoto,
   hydrateGlobalPlant,
   type GlobalPlantSearchResult,
+  type LocationClimateFilter,
 } from './services/globalFloraApi';
 import { loadSavedPlants, persistSavedPlants } from './services/savedPlantsService';
 import type {
@@ -48,6 +49,10 @@ export function App() {
 
   // Multi-select zone filter (empty array = show all plants)
   const [selectedZoneIds, setSelectedZoneIds] = useState<number[]>([]);
+  // Optional dual-constraint (Köppen + USDA) city filter when filtering from a pinned city
+  const [activeLocationFilter, setActiveLocationFilter] = useState<LocationClimateFilter | null>(
+    null
+  );
   const [legendHoveredZoneId, setLegendHoveredZoneId] = useState<number | null>(null);
   const [mapHoveredZoneId, setMapHoveredZoneId] = useState<number | null>(null);
 
@@ -141,11 +146,15 @@ export function App() {
     (nextMode: ClimateLayerMode) => {
       setLayerMode(nextMode);
       clearPlantSelection();
-      setSelectedZoneIds([]);
       setLegendHoveredZoneId(null);
       setMapHoveredZoneId(null);
+      setSelectedZoneIds(
+        activeLocationFilter
+          ? [nextMode === 'koppen' ? activeLocationFilter.koppenId : activeLocationFilter.usdaId]
+          : []
+      );
     },
-    [clearPlantSelection]
+    [activeLocationFilter, clearPlantSelection]
   );
 
   const handleSelectCuratedPlant = useCallback((plantId: string | null) => {
@@ -262,6 +271,7 @@ export function App() {
   const handleToggleZone = useCallback(
     (zoneId: number) => {
       clearPlantSelection();
+      setActiveLocationFilter(null);
       setLegendHoveredZoneId(null);
       setSelectedZoneIds((prev) =>
         prev.includes(zoneId)
@@ -276,6 +286,7 @@ export function App() {
   const handleToggleZoneRange = useCallback(
     (zoneIds: number[]) => {
       clearPlantSelection();
+      setActiveLocationFilter(null);
       setLegendHoveredZoneId(null);
       setSelectedZoneIds((prev) => {
         const allIncluded = zoneIds.every((id) => prev.includes(id));
@@ -300,8 +311,22 @@ export function App() {
 
   const handleClearFilter = useCallback(() => {
     setSelectedZoneIds([]);
+    setActiveLocationFilter(null);
     setLegendHoveredZoneId(null);
   }, []);
+
+  const handleRemoveLocationAxis = useCallback(
+    (removedMode: ClimateLayerMode) => {
+      if (!activeLocationFilter) return;
+      const keepMode: ClimateLayerMode = removedMode === 'koppen' ? 'usda' : 'koppen';
+      const keepZoneId =
+        keepMode === 'koppen' ? activeLocationFilter.koppenId : activeLocationFilter.usdaId;
+      setActiveLocationFilter(null);
+      setLayerMode(keepMode);
+      setSelectedZoneIds([keepZoneId]);
+    },
+    [activeLocationFilter]
+  );
 
   const handleSelectLocation = useCallback((point: ClimatePointData) => {
     setPinnedLocation(point);
@@ -354,6 +379,7 @@ export function App() {
   const handleHighlightZoneGlobally = useCallback(
     (mode: ClimateLayerMode, zoneId: number) => {
       clearPlantSelection();
+      setActiveLocationFilter(null);
       setLayerMode(mode);
       setLeftTab('zones');
       setIsDrawerCollapsed(false);
@@ -364,15 +390,21 @@ export function App() {
   );
 
   const handleFilterPlantsForLocation = useCallback(
-    (mode: ClimateLayerMode, zoneId: number) => {
+    (location: ClimatePointData) => {
       clearPlantSelection();
-      setLayerMode(mode);
       setLeftTab('plants');
       setIsDrawerCollapsed(false);
       setLegendHoveredZoneId(null);
-      setSelectedZoneIds([zoneId]);
+      setActiveLocationFilter({
+        label: location.nearestCityName || location.countryName || 'Selected Location',
+        lat: location.lat,
+        lon: location.lon,
+        koppenId: location.koppen.id,
+        usdaId: location.usda.id,
+      });
+      setSelectedZoneIds([layerMode === 'koppen' ? location.koppen.id : location.usda.id]);
     },
-    [clearPlantSelection]
+    [clearPlantSelection, layerMode]
   );
 
   const highlightedZoneIds = useMemo<Set<number> | null>(() => {
@@ -443,6 +475,7 @@ export function App() {
               tempUnit={tempUnit}
               coverage={dataset.coverage}
               selectedZoneIds={selectedZoneIds}
+              activeLocationFilter={activeLocationFilter}
               mapHoveredZoneId={mapHoveredZoneId}
               selectedPlantId={selectedPlant?.id ?? loadingGlobalPlant?.id ?? null}
               loadingPlantId={loadingGlobalPlant?.id ?? null}
@@ -459,6 +492,7 @@ export function App() {
               onToggleZoneRange={handleToggleZoneRange}
               onToggleKoppenGroup={handleToggleKoppenGroup}
               onHoverLegendZone={setLegendHoveredZoneId}
+              onRemoveLocationAxis={handleRemoveLocationAxis}
               onClearFilter={handleClearFilter}
             />
 
@@ -470,7 +504,7 @@ export function App() {
               loadingGlobalPlant={loadingGlobalPlant}
               pinnedLocation={pinnedLocation}
               focusedZoneId={focusedZoneId}
-              selectedZoneIds={selectedZoneIds}
+              activeLocationFilter={activeLocationFilter}
               layerMode={layerMode}
               tempUnit={tempUnit}
               coverage={dataset.coverage}

@@ -24,6 +24,7 @@ import {
   searchAllEarthPlants,
   type BotanicalTaxonNode,
   type GlobalPlantSearchResult,
+  type LocationClimateFilter,
 } from '../services/globalFloraApi';
 import { BotanicalTaxonomyTree } from './BotanicalTaxonomyTree';
 import { evaluatePlantAtLocation } from '../services/plantCompatibilityService';
@@ -49,6 +50,7 @@ interface ZoneLegendProps {
   tempUnit: TemperatureUnit;
   coverage: CoverageStats;
   selectedZoneIds: number[];
+  activeLocationFilter: LocationClimateFilter | null;
   mapHoveredZoneId: number | null;
   selectedPlantId: string | null;
   loadingPlantId: string | null;
@@ -65,6 +67,7 @@ interface ZoneLegendProps {
   onToggleZoneRange: (zoneIds: number[]) => void;
   onToggleKoppenGroup: (group: KoppenGroupId) => void;
   onHoverLegendZone: (zoneId: number | null) => void;
+  onRemoveLocationAxis: (removedMode: ClimateLayerMode) => void;
   onClearFilter: () => void;
 }
 
@@ -89,8 +92,23 @@ function formatCompactCount(n: number): string {
 function plantMatchesSelectedZones(
   plant: PlantProfile,
   mode: ClimateLayerMode,
-  selectedZoneIds: number[]
+  selectedZoneIds: number[],
+  locationFilter: LocationClimateFilter | null
 ): boolean {
+  if (locationFilter) {
+    if (plant.preferredKoppenCodes.length === 0) return false;
+    const inHardiness =
+      locationFilter.usdaId >= plant.hardiness.minUsdaZoneId &&
+      locationFilter.usdaId <= plant.hardiness.maxUsdaZoneId;
+    if (!inHardiness) return false;
+    const code = KOPPEN_BY_ID[locationFilter.koppenId]?.code;
+    if (!code) return false;
+    return (
+      plant.preferredKoppenCodes.includes(code) ||
+      (plant.tolerableKoppenCodes?.includes(code) ?? false)
+    );
+  }
+
   if (selectedZoneIds.length === 0) return true;
   if (plant.preferredKoppenCodes.length === 0) return false;
 
@@ -126,6 +144,7 @@ export function ZoneLegend({
   tempUnit,
   coverage,
   selectedZoneIds,
+  activeLocationFilter,
   mapHoveredZoneId,
   selectedPlantId,
   loadingPlantId,
@@ -142,6 +161,7 @@ export function ZoneLegend({
   onToggleZoneRange,
   onToggleKoppenGroup,
   onHoverLegendZone,
+  onRemoveLocationAxis,
   onClearFilter,
 }: ZoneLegendProps) {
   const [floraScope, setFloraScope] = useState<FloraScope>('earth');
@@ -216,24 +236,84 @@ export function ZoneLegend({
     E: true,
   });
 
-  const hasZoneFilter = selectedZoneIds.length > 0;
-  const zoneFilterKey = `${layerMode}:${selectedZoneIds.join(',')}`;
+  const hasZoneFilter = selectedZoneIds.length > 0 || activeLocationFilter !== null;
+  const locationFilterKey = activeLocationFilter
+    ? `${activeLocationFilter.koppenId}:${activeLocationFilter.usdaId}:${activeLocationFilter.lat.toFixed(2)},${activeLocationFilter.lon.toFixed(2)}`
+    : '';
+  const zoneFilterKey = `${layerMode}:${selectedZoneIds.join(',')}|${locationFilterKey}`;
   const trimmedQuery = plantQuery.trim();
   const shouldQueryEarth = activeTab === 'plants' && floraScope === 'earth';
 
   // Active zone badge descriptors for chips inside Flora tab
   const activeZoneChips = useMemo(() => {
+    if (activeLocationFilter) {
+      const k = KOPPEN_BY_ID[activeLocationFilter.koppenId];
+      const u = USDA_BY_ID[activeLocationFilter.usdaId];
+      const chips: Array<{
+        key: string;
+        code: string;
+        color: string;
+        title: string;
+        onRemove: () => void;
+      }> = [];
+      if (k) {
+        chips.push({
+          key: `loc-k-${k.id}`,
+          code: k.code,
+          color: k.color,
+          title: `Remove Köppen ${k.code} (${k.name}) constraint`,
+          onRemove: () => onRemoveLocationAxis('koppen'),
+        });
+      }
+      if (u) {
+        chips.push({
+          key: `loc-u-${u.id}`,
+          code: `USDA ${u.code}`,
+          color: u.color,
+          title: `Remove USDA Zone ${u.code} hardiness constraint`,
+          onRemove: () => onRemoveLocationAxis('usda'),
+        });
+      }
+      return chips;
+    }
+
     return selectedZoneIds
       .map((id) => {
         if (layerMode === 'koppen') {
           const z = KOPPEN_BY_ID[id];
-          return z ? { id, code: z.code, color: z.color, title: z.name } : null;
+          return z
+            ? {
+                key: `k-${id}`,
+                code: z.code,
+                color: z.color,
+                title: `Remove ${z.name} filter`,
+                onRemove: () => onToggleZone(id),
+              }
+            : null;
         }
         const u = USDA_BY_ID[id];
-        return u ? { id, code: `Z${u.code}`, color: u.color, title: `USDA Zone ${u.code}` } : null;
+        return u
+          ? {
+              key: `u-${id}`,
+              code: `Z${u.code}`,
+              color: u.color,
+              title: `Remove USDA Zone ${u.code} filter`,
+              onRemove: () => onToggleZone(id),
+            }
+          : null;
       })
-      .filter((x): x is { id: number; code: string; color: string; title: string } => x !== null);
-  }, [layerMode, selectedZoneIds]);
+      .filter(
+        (
+          x
+        ): x is {
+          key: string;
+          code: string;
+          color: string;
+          title: string;
+          onRemove: () => void;
+        } => x !== null
+      );
+  }, [activeLocationFilter, layerMode, onRemoveLocationAxis, onToggleZone, selectedZoneIds]);
 
   // Live query against iNaturalist + GBIF (filtered by selectedZoneIds when any zones are active!)
   useEffect(() => {
@@ -263,8 +343,13 @@ export function ZoneLegend({
           setEarthTotal(total);
         },
         zoneFilter:
-          selectedZoneIds.length > 0
-            ? { dataset, mode: layerMode, zoneIds: selectedZoneIds }
+          selectedZoneIds.length > 0 || activeLocationFilter
+            ? {
+                dataset,
+                mode: layerMode,
+                zoneIds: selectedZoneIds,
+                locationFilter: activeLocationFilter ?? undefined,
+              }
             : undefined,
       })
         .then((res) => {
@@ -287,37 +372,98 @@ export function ZoneLegend({
     return () => {
       window.clearTimeout(timer);
     };
-  }, [dataset, layerMode, selectedTaxon.id, selectedZoneIds, shouldQueryEarth, trimmedQuery, zoneFilterKey]);
+  }, [
+    activeLocationFilter,
+    dataset,
+    layerMode,
+    selectedTaxon.id,
+    selectedZoneIds,
+    shouldQueryEarth,
+    trimmedQuery,
+    zoneFilterKey,
+  ]);
 
-  const handleLoadMoreEarth = () => {
+  const handleLoadMoreEarth = async () => {
     if (earthLoading || !earthHasMore) return;
-    const nextPage = earthPage + 1;
+
+    searchAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    searchAbortRef.current = ctrl;
     setEarthLoading(true);
-    searchAllEarthPlants(trimmedQuery, {
-      taxonId: selectedTaxon.id,
-      page: nextPage,
-      perPage: 24,
-      zoneFilter:
-        selectedZoneIds.length > 0
-          ? { dataset, mode: layerMode, zoneIds: selectedZoneIds }
-          : undefined,
-    })
-      .then((res) => {
-        setEarthPage(nextPage);
+
+    const seenIds = new Set(earthResults.map((x) => x.id));
+    const zoneFilterArg =
+      selectedZoneIds.length > 0 || activeLocationFilter
+        ? {
+            dataset,
+            mode: layerMode,
+            zoneIds: selectedZoneIds,
+            locationFilter: activeLocationFilter ?? undefined,
+          }
+        : undefined;
+
+    const appendUnique = (items: GlobalPlantSearchResult[]): number => {
+      const fresh: GlobalPlantSearchResult[] = [];
+      for (const item of items) {
+        if (!seenIds.has(item.id)) {
+          seenIds.add(item.id);
+          fresh.push(item);
+        }
+      }
+      if (fresh.length > 0) {
         setEarthResults((prev) => {
-          const seen = new Set(prev.map((x) => x.id));
+          const existing = new Set(prev.map((x) => x.id));
           const merged = [...prev];
-          for (const item of res.results) {
-            if (!seen.has(item.id)) merged.push(item);
+          for (const item of fresh) {
+            if (!existing.has(item.id)) merged.push(item);
           }
           return merged;
         });
-        setEarthHasMore(res.hasMore);
-      })
-      .catch(() => {
-        // non-fatal
-      })
-      .finally(() => setEarthLoading(false));
+      }
+      return fresh.length;
+    };
+
+    try {
+      // Automatically advance across up to 4 API pages if a page has mostly duplicates or
+      // out-of-zone species, streaming verified new plants in live as they are found.
+      let scanPage = earthPage;
+      let moreAvailable = true;
+      let totalAdded = 0;
+      const maxPagesToScan = zoneFilterArg ? 4 : 1;
+
+      for (let attempt = 0; attempt < maxPagesToScan && moreAvailable; attempt++) {
+        if (ctrl.signal.aborted) break;
+        scanPage += 1;
+
+        const res = await searchAllEarthPlants(trimmedQuery, {
+          taxonId: selectedTaxon.id,
+          page: scanPage,
+          perPage: 20,
+          excludeIds: new Set(seenIds),
+          signal: ctrl.signal,
+          onProgress: (partial) => {
+            if (ctrl.signal.aborted) return;
+            totalAdded += appendUnique(partial);
+          },
+          zoneFilter: zoneFilterArg,
+        });
+
+        if (ctrl.signal.aborted) break;
+        totalAdded += appendUnique(res.results);
+        moreAvailable = res.hasMore;
+        setEarthPage(scanPage);
+        setEarthHasMore(moreAvailable);
+
+        // Stop scanning further pages as soon as we've delivered a meaningful batch
+        if (totalAdded >= 6) break;
+      }
+    } catch {
+      // non-fatal
+    } finally {
+      if (!ctrl.signal.aborted) {
+        setEarthLoading(false);
+      }
+    }
   };
 
   // Filtered Saved plants (respects BOTH text search AND multi-selected climate zones!)
@@ -326,7 +472,10 @@ export function ZoneLegend({
     const list: Array<{ plant: PlantProfile; verdict?: SurvivalVerdict; score: number }> = [];
 
     for (const plant of savedPlants) {
-      if (hasZoneFilter && !plantMatchesSelectedZones(plant, layerMode, selectedZoneIds)) {
+      if (
+        hasZoneFilter &&
+        !plantMatchesSelectedZones(plant, layerMode, selectedZoneIds, activeLocationFilter)
+      ) {
         continue;
       }
 
@@ -349,7 +498,15 @@ export function ZoneLegend({
       );
     }
     return list;
-  }, [hasZoneFilter, layerMode, pinnedLocation, savedPlants, selectedZoneIds, trimmedQuery]);
+  }, [
+    activeLocationFilter,
+    hasZoneFilter,
+    layerMode,
+    pinnedLocation,
+    savedPlants,
+    selectedZoneIds,
+    trimmedQuery,
+  ]);
 
   const toggleKoppenGroupExpand = (g: KoppenGroupId) => {
     setExpandedKoppenGroups((prev) => ({ ...prev, [g]: !prev[g] }));
@@ -473,8 +630,16 @@ export function ZoneLegend({
               <div className="active-zone-filter-strip" aria-label="Active climate zone filters">
                 <div className="active-zone-filter-strip__head">
                   <span>
-                    Filtering by <strong>{selectedZoneIds.length}</strong>{' '}
-                    {selectedZoneIds.length === 1 ? 'zone' : 'zones'}
+                    {activeLocationFilter ? (
+                      <>
+                        Growing in <strong>{activeLocationFilter.label}</strong>
+                      </>
+                    ) : (
+                      <>
+                        Filtering by <strong>{selectedZoneIds.length}</strong>{' '}
+                        {selectedZoneIds.length === 1 ? 'zone' : 'zones'}
+                      </>
+                    )}
                   </span>
                   <button
                     type="button"
@@ -487,11 +652,11 @@ export function ZoneLegend({
                 <div className="active-zone-chips">
                   {activeZoneChips.map((chip) => (
                     <button
-                      key={chip.id}
+                      key={chip.key}
                       type="button"
                       className="active-zone-chip"
-                      onClick={() => onToggleZone(chip.id)}
-                      title={`Remove ${chip.title} filter`}
+                      onClick={chip.onRemove}
+                      title={chip.title}
                     >
                       <span
                         className="active-zone-chip__dot"

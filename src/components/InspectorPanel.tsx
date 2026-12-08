@@ -23,7 +23,10 @@ import { KOPPEN_BY_CODE, KOPPEN_BY_ID, KOPPEN_GROUPS } from '../data/koppenZones
 import { ENCYCLOPEDIA_GROUPS } from '../data/floraCatalog';
 import { USDA_BY_ID } from '../data/usdaZones';
 import type { ClimateAtlasDataset, CoverageStats } from '../services/climateGridService';
-import type { GlobalPlantSearchResult } from '../services/globalFloraApi';
+import type {
+  GlobalPlantSearchResult,
+  LocationClimateFilter,
+} from '../services/globalFloraApi';
 import {
   evaluatePlantAtLocation,
   findPlantsForZone,
@@ -45,7 +48,7 @@ interface InspectorPanelProps {
   loadingGlobalPlant: GlobalPlantSearchResult | null;
   pinnedLocation: ClimatePointData | null;
   focusedZoneId: number | null;
-  selectedZoneIds: number[];
+  activeLocationFilter: LocationClimateFilter | null;
   layerMode: ClimateLayerMode;
   tempUnit: TemperatureUnit;
   coverage: CoverageStats;
@@ -55,7 +58,7 @@ interface InspectorPanelProps {
   onLocatePlantOrigin: (plant: PlantProfile) => void;
   onCloseLocation: () => void;
   onHighlightZoneGlobally: (mode: ClimateLayerMode, zoneId: number) => void;
-  onFilterPlantsForLocation: (mode: ClimateLayerMode, zoneId: number) => void;
+  onFilterPlantsForLocation: (location: ClimatePointData) => void;
   onClearZoneFocus: () => void;
 }
 
@@ -128,7 +131,7 @@ export function InspectorPanel({
   loadingGlobalPlant,
   pinnedLocation,
   focusedZoneId,
-  selectedZoneIds,
+  activeLocationFilter,
   layerMode,
   tempUnit,
   coverage,
@@ -550,11 +553,10 @@ export function InspectorPanel({
     const title = nearestCityName || countryName || 'Selected Location';
     const subtitle = nearestCityName && countryName ? countryName : formatCoords(lat, lon);
 
-    const activeFilterZoneId = layerMode === 'koppen' ? koppen.id : usda.id;
-    const activeFilterZoneLabel = layerMode === 'koppen' ? koppen.code : `USDA ${usda.code}`;
-    const activeFilterZoneColor = layerMode === 'koppen' ? koppen.color : usda.color;
-    const isFilteringThisZone =
-      selectedZoneIds.length === 1 && selectedZoneIds[0] === activeFilterZoneId;
+    const isFilteringThisLocation =
+      activeLocationFilter !== null &&
+      activeLocationFilter.koppenId === koppen.id &&
+      activeLocationFilter.usdaId === usda.id;
 
     return (
       <aside
@@ -676,29 +678,31 @@ export function InspectorPanel({
           </dl>
         </div>
 
-        {/* Filter Global Flora by This Location's Climate Zone */}
+        {/* Filter Global Flora by This Location's Climate (Both Köppen + USDA Hardiness) */}
         <div className="inspector-section">
           <button
             type="button"
             id="filter-location-plants-btn"
-            className={`location-filter-btn ${isFilteringThisZone ? 'is-active' : ''}`}
-            onClick={() => onFilterPlantsForLocation(layerMode, activeFilterZoneId)}
+            className={`location-filter-btn ${isFilteringThisLocation ? 'is-active' : ''}`}
+            onClick={() => onFilterPlantsForLocation(pinnedLocation)}
           >
             <span className="location-filter-btn__left">
               <Sprout size={15} />
               <span>
-                {isFilteringThisZone
-                  ? `Filtering flora for ${activeFilterZoneLabel}`
+                {isFilteringThisLocation
+                  ? `Filtering plants for ${title}`
                   : 'Filter plants that grow here'}
               </span>
             </span>
             <span className="location-filter-btn__badge">
               <span
                 className="swatch-dot"
-                style={{ backgroundColor: activeFilterZoneColor }}
+                style={{ backgroundColor: koppen.color }}
                 aria-hidden="true"
               />
-              <span>{activeFilterZoneLabel}</span>
+              <span>
+                {koppen.code} · {usda.code}
+              </span>
             </span>
           </button>
         </div>
