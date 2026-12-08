@@ -1,0 +1,1198 @@
+import { KOPPEN_BY_ID } from '../data/koppenZones';
+import { USDA_BY_ID } from '../data/usdaZones';
+import { REFERENCE_CITIES } from '../data/referenceCities';
+import { GRID_H, GRID_W, getClimateAt, type ClimateAtlasDataset } from './climateGridService';
+import type { ClimateLayerMode, KoppenCode, UsdaZoneCode } from '../types/climate';
+import type {
+  EncyclopediaGroup,
+  FrostTolerance,
+  OriginRegion,
+  PlantProfile,
+  WildObservationPoint,
+} from '../types/plant';
+
+/**
+ * Live Global Plantae Encyclopedia Service
+ * Connects Zonae to ALL ~400,000+ known plant species on Earth via:
+ *  - iNaturalist API v1 (Plantae taxon_id 47126: search, photos, common names, conservation status, families)
+ *  - GBIF API v1 (Backbone taxonomy & georeferenced global occurrences)
+ *  - Wikipedia REST API v1 (Encyclopedia descriptions & botanical photography)
+ *
+ * Uses Zonae's in-memory 0.25° climate & USDA grids to infer any plant's real
+ * global climate & hardiness envelope directly from wild observations.
+ */
+
+export interface GlobalPlantSearchResult {
+  id: string;
+  inatId?: number;
+  gbifKey?: number;
+  commonName: string;
+  scientificName: string;
+  rank: string;
+  thumbnailUrl?: string;
+  mediumImageUrl?: string;
+  imageAttribution?: string;
+  wikipediaUrl?: string;
+  observationsCount: number;
+  conservationStatus?: string;
+  family?: string;
+  /** Verified empirical USDA range when filtered by climate zone (e.g. "7a–9b") */
+  verifiedUsdaRange?: string;
+}
+
+export interface WorldPlantFamilyFilter {
+  id: string;
+  label: string;
+  scientificTaxon: string;
+  fallbackTaxonId?: number;
+}
+
+/** Curated major botanical lineages covering Earth's plant kingdom for browsing */
+export const WORLD_PLANT_FAMILIES: WorldPlantFamilyFilter[] = [
+  { id: 'all-plantae', label: 'All Plants', scientificTaxon: 'Plantae', fallbackTaxonId: 47126 },
+  { id: 'trees-oaks', label: 'Oaks & Beeches', scientificTaxon: 'Fagaceae' },
+  { id: 'proteaceae', label: 'Proteas', scientificTaxon: 'Proteaceae' },
+  { id: 'orchidaceae', label: 'Orchids', scientificTaxon: 'Orchidaceae' },
+  { id: 'cactaceae', label: 'Cacti', scientificTaxon: 'Cactaceae' },
+  { id: 'asphodelaceae', label: 'Aloes', scientificTaxon: 'Asphodelaceae' },
+  { id: 'pinaceae', label: 'Pines & Firs', scientificTaxon: 'Pinaceae' },
+  { id: 'arecaceae', label: 'Palms', scientificTaxon: 'Arecaceae' },
+  { id: 'rosaceae', label: 'Roses & Fruits', scientificTaxon: 'Rosaceae' },
+  { id: 'asteraceae', label: 'Daisies', scientificTaxon: 'Asteraceae' },
+  { id: 'fabaceae', label: 'Acacias & Peas', scientificTaxon: 'Fabaceae' },
+  { id: 'lamiaceae', label: 'Mints & Herbs', scientificTaxon: 'Lamiaceae' },
+  { id: 'polypodiales', label: 'Ferns', scientificTaxon: 'Polypodiales' },
+  { id: 'poaceae', label: 'Grasses & Bamboo', scientificTaxon: 'Poaceae' },
+  { id: 'ericaceae', label: 'Heaths & Rhodos', scientificTaxon: 'Ericaceae' },
+  { id: 'carnivorous', label: 'Sundews', scientificTaxon: 'Droseraceae' },
+];
+
+interface INatTaxonRaw {
+  id: number;
+  name: string;
+  rank?: string;
+  preferred_common_name?: string;
+  observations_count?: number;
+  wikipedia_url?: string;
+  wikipedia_summary?: string;
+  default_photo?: {
+    square_url?: string;
+    medium_url?: string;
+    attribution?: string;
+  };
+  conservation_status?: {
+    status_name?: string;
+  };
+}
+
+interface GbifSpeciesRaw {
+  key: number;
+  nubKey?: number;
+  scientificName?: string;
+  canonicalName?: string;
+  family?: string;
+  order?: string;
+  class?: string;
+  vernacularNames?: Array<{ vernacularName?: string; language?: string }>;
+}
+
+interface InferredClimateEnvelope {
+  sampleCount: number;
+  minUsdaId: number;
+  maxUsdaId: number;
+  minUsdaCode: UsdaZoneCode;
+  maxUsdaCode: UsdaZoneCode;
+  preferredKoppenCodes: KoppenCode[];
+  tolerableKoppenCodes: KoppenCode[];
+  dedupedPoints: WildObservationPoint[];
+  centerLat: number;
+  centerLon: number;
+}
+
+/** Compact persisted envelope (without raw coordinate dots) for instant repeat filtering */
+interface CompactPersistedEnvelope {
+  n: number;
+  u0: number;
+  u1: number;
+  pk: KoppenCode[];
+  tk: KoppenCode[];
+  lat: number;
+  lon: number;
+}
+
+const ENVELOPE_STORAGE_KEY = 'zonae:climate-envelopes:v1';
+const MAX_PERSISTED_ENVELOPES = 1200;
+
+const familyTaxonIdCache = new Map<string, number>([['Plantae', 47126]]);
+const hydratedPlantCache = new Map<string, PlantProfile>();
+const envelopeCache = new Map<string, InferredClimateEnvelope>();
+const compactEnvelopeCache = new Map<string, CompactPersistedEnvelope>();
+const photoCache = new Map<
+  string,
+  { url?: string; fallbackUrl?: string; attribution?: string; wikipediaUrl?: string }
+>();
+
+// Hydrate compact climate envelope cache once from localStorage for instant repeat filtering
+(() => {
+  if (typeof window === 'undefined') return;
+  try {
+    const raw = window.localStorage.getItem(ENVELOPE_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<string, CompactPersistedEnvelope>;
+    if (parsed && typeof parsed === 'object') {
+      for (const [k, v] of Object.entries(parsed)) {
+        if (v && typeof v.u0 === 'number' && typeof v.u1 === 'number' && Array.isArray(v.pk)) {
+          compactEnvelopeCache.set(k, v);
+        }
+      }
+    }
+  } catch {
+    // ignore corrupted storage
+  }
+})();
+
+let persistTimer: number | null = null;
+function schedulePersistEnvelopes() {
+  if (typeof window === 'undefined') return;
+  if (persistTimer !== null) return;
+  persistTimer = window.setTimeout(() => {
+    persistTimer = null;
+    try {
+      const entries = Array.from(compactEnvelopeCache.entries()).slice(-MAX_PERSISTED_ENVELOPES);
+      const obj: Record<string, CompactPersistedEnvelope> = {};
+      for (const [k, v] of entries) {
+        obj[k] = v;
+      }
+      window.localStorage.setItem(ENVELOPE_STORAGE_KEY, JSON.stringify(obj));
+    } catch {
+      // ignore quota errors
+    }
+  }, 1200);
+}
+
+function toFullEnvelope(c: CompactPersistedEnvelope): InferredClimateEnvelope {
+  return {
+    sampleCount: c.n,
+    minUsdaId: c.u0,
+    maxUsdaId: c.u1,
+    minUsdaCode: (USDA_BY_ID[c.u0]?.code ?? '8a') as UsdaZoneCode,
+    maxUsdaCode: (USDA_BY_ID[c.u1]?.code ?? '11a') as UsdaZoneCode,
+    preferredKoppenCodes: c.pk,
+    tolerableKoppenCodes: c.tk,
+    dedupedPoints: [],
+    centerLat: c.lat,
+    centerLon: c.lon,
+  };
+}
+
+export function getCachedPlantPhoto(scientificName: string) {
+  return photoCache.get(scientificName);
+}
+
+function titleCase(str: string): string {
+  return str.replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+function mapInatTaxon(t: INatTaxonRaw): GlobalPlantSearchResult {
+  const common = t.preferred_common_name ? titleCase(t.preferred_common_name) : t.name;
+  return {
+    id: `inat-${t.id}`,
+    inatId: t.id,
+    commonName: common,
+    scientificName: t.name,
+    rank: t.rank ?? 'species',
+    thumbnailUrl: t.default_photo?.square_url,
+    mediumImageUrl: t.default_photo?.medium_url,
+    imageAttribution: t.default_photo?.attribution,
+    wikipediaUrl: t.wikipedia_url,
+    observationsCount: t.observations_count ?? 0,
+    conservationStatus: t.conservation_status?.status_name,
+  };
+}
+
+/**
+ * Resolves a botanical family/order scientific name to its iNaturalist taxon ID (cached).
+ */
+async function resolveFamilyTaxonId(
+  family: WorldPlantFamilyFilter,
+  signal?: AbortSignal
+): Promise<number> {
+  const cached = familyTaxonIdCache.get(family.scientificTaxon);
+  if (cached) return cached;
+  if (family.fallbackTaxonId) {
+    familyTaxonIdCache.set(family.scientificTaxon, family.fallbackTaxonId);
+    return family.fallbackTaxonId;
+  }
+
+  const url = `https://api.inaturalist.org/v1/taxa?q=${encodeURIComponent(
+    family.scientificTaxon
+  )}&iconic_taxa=Plantae&is_active=true&per_page=10`;
+  const res = await fetch(url, { signal });
+  if (!res.ok) return 47126;
+  const json = (await res.json()) as { results?: INatTaxonRaw[] };
+  const exact = json.results?.find(
+    (r) => r.name.toLowerCase() === family.scientificTaxon.toLowerCase()
+  );
+  const id = exact?.id ?? json.results?.[0]?.id ?? 47126;
+  familyTaxonIdCache.set(family.scientificTaxon, id);
+  return id;
+}
+
+/** Extra ecological hotspots ensuring every Köppen & USDA zone has a rich sampling anchor */
+const ECOLOGICAL_ANCHORS: Array<{ lat: number; lon: number }> = [
+  { lat: -33.99, lon: 18.43 }, // Cape Town (Csb)
+  { lat: -33.6, lon: 19.0 },   // Paarl/Winelands (Csa)
+  { lat: -29.66, lon: 17.88 }, // Namaqualand (BWk)
+  { lat: -28.45, lon: 21.26 }, // Upington (BWh)
+  { lat: -24.99, lon: 31.59 }, // Kruger / Lowveld (BSh)
+  { lat: -26.20, lon: 28.05 }, // Johannesburg (Cwb)
+  { lat: -34.04, lon: 23.05 }, // Knysna (Cfb)
+  { lat: -29.86, lon: 31.02 }, // Durban (Cfa)
+  { lat: 37.77, lon: -122.42 }, // San Francisco (Csb)
+  { lat: 32.22, lon: -110.97 }, // Tucson Sonoran (BSh/BWh)
+  { lat: 36.11, lon: -115.17 }, // Mojave (BWh)
+  { lat: 38.72, lon: -9.14 },  // Lisbon (Csa)
+  { lat: 41.90, lon: 12.50 },  // Rome (Csa)
+  { lat: 51.48, lon: -0.29 },  // London (Cfb)
+  { lat: 47.37, lon: 8.54 },   // Zurich (Cfb/Dfb)
+  { lat: 46.55, lon: 7.98 },   // Swiss Alps (ET/Dfc)
+  { lat: 59.33, lon: 18.07 },  // Stockholm (Dfb)
+  { lat: 64.15, lon: -21.94 }, // Reykjavik (Cfc/ET)
+  { lat: 69.65, lon: 18.96 },  // Tromso (Dfc/ET)
+  { lat: 64.84, lon: -147.72 }, // Fairbanks (Dfc)
+  { lat: 62.04, lon: 129.68 }, // Yakutsk (Dfd)
+  { lat: 44.98, lon: -93.27 }, // Minneapolis (Dfa)
+  { lat: 39.74, lon: -104.99 }, // Denver (BSk)
+  { lat: 35.68, lon: 139.69 }, // Tokyo (Cfa)
+  { lat: 39.90, lon: 116.41 }, // Beijing (Dwa)
+  { lat: 45.75, lon: 126.63 }, // Harbin (Dwa/Dwb)
+  { lat: 25.04, lon: 102.71 }, // Kunming (Cwb)
+  { lat: 1.35, lon: 103.82 },  // Singapore (Af)
+  { lat: -3.12, lon: -60.02 }, // Manaus (Am/Af)
+  { lat: 13.76, lon: 100.50 }, // Bangkok (Aw)
+  { lat: 19.08, lon: 72.88 },  // Mumbai (Am)
+  { lat: 25.76, lon: -80.19 }, // Miami (Am/Aw)
+  { lat: 21.31, lon: -157.86 }, // Honolulu (As)
+  { lat: -16.50, lon: -68.15 }, // La Paz (Cwc/ET)
+  { lat: -33.45, lon: -70.67 }, // Santiago (Csb/BSk)
+  { lat: -54.80, lon: -68.30 }, // Ushuaia (Cfc/ET)
+  { lat: -31.95, lon: 115.86 }, // Perth (Csa)
+  { lat: -33.87, lon: 151.21 }, // Sydney (Cfa)
+  { lat: -23.70, lon: 133.88 }, // Alice Springs (BWh)
+  { lat: -1.29, lon: 36.82 },  // Nairobi (Cwb)
+  { lat: 43.24, lon: 76.89 },  // Almaty (Dfa/BSk)
+  { lat: 41.30, lon: 69.24 },  // Tashkent (Csa/Dsa)
+  { lat: 38.56, lon: 68.78 },  // Dushanbe (Dsa/Dsb)
+  { lat: 40.18, lon: 44.51 },  // Yerevan (BSk/Dfa)
+  { lat: 36.80, lon: -119.40 }, // Sierra/Central Valley (Csa/Dsb)
+  { lat: 44.06, lon: -121.31 }, // Bend Oregon (Dsb/Csb)
+];
+
+interface ZoneSampleCircle {
+  zoneId: number;
+  lat: number;
+  lng: number;
+  radiusKm: number;
+}
+
+const zoneSampleCache = new WeakMap<ClimateAtlasDataset, Map<string, ZoneSampleCircle>>();
+
+function countMatchingNeighborhood(
+  grid: Uint8Array,
+  gx: number,
+  gy: number,
+  zoneId: number
+): number {
+  let count = 0;
+  for (let dy = -1; dy <= 1; dy++) {
+    const ny = gy + dy;
+    if (ny < 0 || ny >= GRID_H) continue;
+    const rowOff = ny * GRID_W;
+    for (let dx = -1; dx <= 1; dx++) {
+      const nx = (gx + dx + GRID_W) % GRID_W;
+      if (grid[rowOff + nx] === zoneId) count++;
+    }
+  }
+  return count;
+}
+
+/**
+ * Finds a tight, biodiversity-rich interior sampling circle strictly inside
+ * a specific Köppen or USDA zone so neighboring zones don't bleed in.
+ */
+function findSampleCircleForZone(
+  dataset: ClimateAtlasDataset,
+  mode: ClimateLayerMode,
+  zoneId: number
+): ZoneSampleCircle | null {
+  let cache = zoneSampleCache.get(dataset);
+  if (!cache) {
+    cache = new Map();
+    zoneSampleCache.set(dataset, cache);
+  }
+  const key = `${mode}:${zoneId}`;
+  const cached = cache.get(key);
+  if (cached) return cached;
+
+  const grid = mode === 'koppen' ? dataset.koppenGrid : dataset.usdaGrid;
+
+  // 1. Check high-biodiversity anchors, preferring anchors well inside the zone (3x3 purity)
+  const candidates = [
+    ...ECOLOGICAL_ANCHORS,
+    ...REFERENCE_CITIES.map((c) => ({ lat: c.lat, lon: c.lon })),
+  ];
+
+  let bestAnchor: { lat: number; lon: number; purity: number } | null = null;
+  for (const pt of candidates) {
+    const gx = Math.min(GRID_W - 1, Math.max(0, Math.floor((pt.lon + 180) * 4)));
+    const gy = Math.min(GRID_H - 1, Math.max(0, Math.floor((90 - pt.lat) * 4)));
+    if (grid[gy * GRID_W + gx] !== zoneId) continue;
+
+    const purity = countMatchingNeighborhood(grid, gx, gy, zoneId);
+    if (!bestAnchor || purity > bestAnchor.purity) {
+      bestAnchor = { lat: pt.lat, lon: pt.lon, purity };
+      if (purity === 9) break;
+    }
+  }
+
+  if (bestAnchor) {
+    const sample: ZoneSampleCircle = {
+      zoneId,
+      lat: bestAnchor.lat,
+      lng: bestAnchor.lon,
+      radiusKm: bestAnchor.purity >= 7 ? 32 : 20,
+    };
+    cache.set(key, sample);
+    return sample;
+  }
+
+  // 2. Fallback: scan the 0.25° global grid for an interior land cell matching this zoneId
+  let bestLat = 0;
+  let bestLon = 0;
+  let bestPurity = -1;
+
+  for (let gy = 8; gy < GRID_H - 8; gy += 2) {
+    const rowOff = gy * GRID_W;
+    for (let gx = 4; gx < GRID_W - 4; gx += 2) {
+      if (grid[rowOff + gx] !== zoneId) continue;
+      const purity = countMatchingNeighborhood(grid, gx, gy, zoneId);
+      if (purity > bestPurity) {
+        bestPurity = purity;
+        bestLat = 90 - (gy + 0.5) / 4;
+        bestLon = (gx + 0.5) / 4 - 180;
+        if (purity === 9) break;
+      }
+    }
+    if (bestPurity === 9) break;
+  }
+
+  if (bestPurity >= 0) {
+    const sample: ZoneSampleCircle = {
+      zoneId,
+      lat: bestLat,
+      lng: bestLon,
+      radiusKm: bestPurity >= 7 ? 55 : 30,
+    };
+    cache.set(key, sample);
+    return sample;
+  }
+
+  return null;
+}
+
+/**
+ * Fetches wild georeferenced coordinates (GBIF + iNaturalist fallback) and computes the
+ * exact empirical USDA & Köppen climate envelope (6th–94th percentile).
+ * Uses both in-memory full cache and persistent localStorage compact cache so filtering
+ * is fast on first load and instantaneous on repeat queries.
+ */
+async function getOrInferClimateEnvelope(
+  item: { scientificName: string; inatId?: number; gbifKey?: number },
+  dataset: ClimateAtlasDataset,
+  signal?: AbortSignal,
+  options?: { needCoordinates?: boolean }
+): Promise<InferredClimateEnvelope> {
+  const cacheKey = item.scientificName.toLowerCase();
+  const cachedFull = envelopeCache.get(cacheKey);
+  if (cachedFull) return cachedFull;
+
+  if (!options?.needCoordinates) {
+    const cachedCompact = compactEnvelopeCache.get(cacheKey);
+    if (cachedCompact) return toFullEnvelope(cachedCompact);
+  }
+
+  const rawPoints: WildObservationPoint[] = [];
+  const gbifLimit = options?.needCoordinates ? 200 : 100;
+
+  // 1. Primary: GBIF occurrence search (fast, lightweight 100-point sample for verification)
+  try {
+    const gbifUrl = item.gbifKey
+      ? `https://api.gbif.org/v1/occurrence/search?taxonKey=${item.gbifKey}&hasCoordinate=true&hasGeospatialIssue=false&limit=${gbifLimit}`
+      : `https://api.gbif.org/v1/occurrence/search?scientificName=${encodeURIComponent(
+          item.scientificName
+        )}&kingdomKey=6&hasCoordinate=true&hasGeospatialIssue=false&limit=${gbifLimit}`;
+
+    const occRes = await fetch(gbifUrl, { signal });
+    if (occRes.ok) {
+      const occJson = (await occRes.json()) as {
+        results?: Array<{ decimalLatitude?: number; decimalLongitude?: number }>;
+      };
+      for (const r of occJson.results ?? []) {
+        if (typeof r.decimalLatitude === 'number' && typeof r.decimalLongitude === 'number') {
+          rawPoints.push({ lat: r.decimalLatitude, lon: r.decimalLongitude });
+        }
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+
+  // 2. Only fall back to slower iNaturalist observations if GBIF had very few points (< 8)
+  if (rawPoints.length < 8 && item.inatId && !signal?.aborted) {
+    try {
+      const inatObsRes = await fetch(
+        `https://api.inaturalist.org/v1/observations?taxon_id=${item.inatId}&quality_grade=research&geo=true&per_page=80`,
+        { signal }
+      );
+      if (inatObsRes.ok) {
+        const inatObsJson = (await inatObsRes.json()) as {
+          results?: Array<{ geojson?: { coordinates?: [number, number] } }>;
+        };
+        for (const obs of inatObsJson.results ?? []) {
+          const coords = obs.geojson?.coordinates;
+          if (coords && coords.length === 2) {
+            rawPoints.push({ lat: coords[1], lon: coords[0] });
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // Deduplicate onto 0.25° climate cells
+  const cellSeen = new Set<string>();
+  const dedupedPoints: WildObservationPoint[] = [];
+  const usdaSamples: number[] = [];
+  const koppenCounts = new Map<KoppenCode, number>();
+
+  for (const pt of rawPoints) {
+    const cellKey = `${Math.round(pt.lat * 4)},${Math.round(pt.lon * 4)}`;
+    if (cellSeen.has(cellKey)) continue;
+    cellSeen.add(cellKey);
+
+    const climate = getClimateAt(dataset, pt.lat, pt.lon, {
+      includeCountry: false,
+      snapCoastal: true,
+    });
+    if (!climate) continue;
+
+    dedupedPoints.push(pt);
+    usdaSamples.push(climate.usda.id);
+    koppenCounts.set(climate.koppen.code, (koppenCounts.get(climate.koppen.code) ?? 0) + 1);
+  }
+
+  usdaSamples.sort((a, b) => a - b);
+  const sampleCount = usdaSamples.length;
+
+  let minUsdaId = 15;
+  let maxUsdaId = 21;
+  let preferredKoppenCodes: KoppenCode[] = [];
+  let tolerableKoppenCodes: KoppenCode[] = [];
+
+  if (sampleCount > 0) {
+    const pLow = usdaSamples[Math.floor(sampleCount * 0.06)];
+    const pHigh = usdaSamples[Math.min(sampleCount - 1, Math.floor(sampleCount * 0.94))];
+    minUsdaId = Math.max(1, pLow);
+    maxUsdaId = Math.min(26, Math.max(minUsdaId, pHigh));
+
+    const sortedKoppen = Array.from(koppenCounts.entries()).sort((a, b) => b[1] - a[1]);
+    preferredKoppenCodes = sortedKoppen
+      .filter(([, count], idx) => idx === 0 || count / sampleCount >= 0.07)
+      .slice(0, 6)
+      .map(([code]) => code);
+    tolerableKoppenCodes = sortedKoppen
+      .filter(
+        ([code, count]) =>
+          !preferredKoppenCodes.includes(code) && count / sampleCount >= 0.025
+      )
+      .slice(0, 5)
+      .map(([code]) => code);
+  }
+
+  let centerLat = 20;
+  let centerLon = 10;
+  if (dedupedPoints.length > 0) {
+    const lats = dedupedPoints.map((p) => p.lat).sort((a, b) => a - b);
+    const lons = dedupedPoints.map((p) => p.lon).sort((a, b) => a - b);
+    centerLat = lats[Math.floor(lats.length / 2)];
+    centerLon = lons[Math.floor(lons.length / 2)];
+  }
+
+  const envelope: InferredClimateEnvelope = {
+    sampleCount,
+    minUsdaId,
+    maxUsdaId,
+    minUsdaCode: (USDA_BY_ID[minUsdaId]?.code ?? '8a') as UsdaZoneCode,
+    maxUsdaCode: (USDA_BY_ID[maxUsdaId]?.code ?? '11a') as UsdaZoneCode,
+    preferredKoppenCodes,
+    tolerableKoppenCodes,
+    dedupedPoints,
+    centerLat,
+    centerLon,
+  };
+
+  if (!signal?.aborted) {
+    envelopeCache.set(cacheKey, envelope);
+    compactEnvelopeCache.set(cacheKey, {
+      n: sampleCount,
+      u0: minUsdaId,
+      u1: maxUsdaId,
+      pk: preferredKoppenCodes,
+      tk: tolerableKoppenCodes,
+      lat: Number(centerLat.toFixed(2)),
+      lon: Number(centerLon.toFixed(2)),
+    });
+    schedulePersistEnvelopes();
+  }
+  return envelope;
+}
+
+function envelopeMatchesZoneFilter(
+  env: InferredClimateEnvelope,
+  mode: ClimateLayerMode,
+  selectedZoneIds: number[]
+): boolean {
+  if (env.sampleCount === 0) return false;
+  if (mode === 'usda') {
+    return selectedZoneIds.some((zId) => zId >= env.minUsdaId && zId <= env.maxUsdaId);
+  }
+  return selectedZoneIds.some((zId) => {
+    const code = KOPPEN_BY_ID[zId]?.code;
+    if (!code) return false;
+    return env.preferredKoppenCodes.includes(code) || env.tolerableKoppenCodes.includes(code);
+  });
+}
+
+/**
+ * Searches ALL ~400,000+ known plant species on Earth, strictly filtered to species whose
+ * empirical USDA / Köppen climate envelope overlaps the user's selected zone(s).
+ * Supports progressive streaming via `onProgress` so verified plants appear in ~0.5s!
+ */
+export async function searchAllEarthPlants(
+  query: string,
+  options?: {
+    family?: WorldPlantFamilyFilter;
+    page?: number;
+    perPage?: number;
+    signal?: AbortSignal;
+    onProgress?: (partialResults: GlobalPlantSearchResult[], totalResults: number) => void;
+    zoneFilter?: {
+      dataset: ClimateAtlasDataset;
+      mode: ClimateLayerMode;
+      zoneIds: number[];
+    };
+  }
+): Promise<{ results: GlobalPlantSearchResult[]; totalResults: number; hasMore: boolean }> {
+  const trimmed = query.trim();
+  const page = options?.page ?? 1;
+  const perPage = options?.perPage ?? 20;
+  const signal = options?.signal;
+  const zoneFilter = options?.zoneFilter;
+
+  // Zone-filtered mode:
+  //  - If user typed a search query (`trimmed`), search ALL matching taxa globally first,
+  //    then strictly verify each match against the selected zones (so any matching species on
+  //    Earth like "Verbascum thapsus" is found if its climate range overlaps the selected zones).
+  //  - If browsing with no search query, sample strict interior circles of the selected zones
+  //    and strictly verify each candidate's climate range.
+  if (zoneFilter && zoneFilter.zoneIds.length > 0) {
+    const familyTaxonId =
+      options?.family && options.family.id !== 'all-plantae'
+        ? await resolveFamilyTaxonId(options.family, signal)
+        : 47126;
+
+    let candidates: GlobalPlantSearchResult[] = [];
+    let rawTotal = 0;
+    let hasMoreRaw = false;
+
+    if (trimmed) {
+      // Search global Plantae taxa matching the text query (+ optional family), then verify zones
+      const searchPerPage = 28;
+      const params = new URLSearchParams({
+        iconic_taxa: 'Plantae',
+        rank: 'species',
+        is_active: 'true',
+        q: trimmed,
+        page: String(page),
+        per_page: String(searchPerPage),
+        order_by: 'observations_count',
+      });
+      if (familyTaxonId !== 47126) {
+        params.set('taxon_id', String(familyTaxonId));
+      }
+
+      const inatRes = await fetch(`https://api.inaturalist.org/v1/taxa?${params.toString()}`, {
+        signal,
+      });
+      if (inatRes.ok) {
+        const json = (await inatRes.json()) as {
+          total_results?: number;
+          results?: INatTaxonRaw[];
+        };
+        rawTotal = json.total_results ?? 0;
+        candidates = (json.results ?? []).map(mapInatTaxon);
+      }
+
+      // Supplement rare queries from GBIF Backbone
+      if (candidates.length < 4 && page === 1 && !signal?.aborted) {
+        try {
+          const gbifRes = await fetch(
+            `https://api.gbif.org/v1/species/search?q=${encodeURIComponent(
+              trimmed
+            )}&highertaxon_key=6&rank=SPECIES&status=ACCEPTED&limit=12`,
+            { signal }
+          );
+          if (gbifRes.ok) {
+            const gJson = (await gbifRes.json()) as {
+              count?: number;
+              results?: GbifSpeciesRaw[];
+            };
+            const existingSci = new Set(candidates.map((r) => r.scientificName.toLowerCase()));
+            for (const item of gJson.results ?? []) {
+              const sci = item.canonicalName ?? item.scientificName;
+              if (!sci || existingSci.has(sci.toLowerCase())) continue;
+              existingSci.add(sci.toLowerCase());
+              const engVernacular = item.vernacularNames?.find(
+                (v) => v.language === 'eng' && v.vernacularName
+              )?.vernacularName;
+              candidates.push({
+                id: `gbif-${item.nubKey ?? item.key}`,
+                gbifKey: item.nubKey ?? item.key,
+                commonName: engVernacular ? titleCase(engVernacular) : sci,
+                scientificName: sci,
+                rank: 'species',
+                observationsCount: 0,
+                family: item.family,
+              });
+            }
+            rawTotal = Math.max(rawTotal, gJson.count ?? candidates.length);
+          }
+        } catch {
+          // non-fatal
+        }
+      }
+
+      hasMoreRaw = page * searchPerPage < Math.min(rawTotal, 5000);
+    } else {
+      // Browse mode (no text query): sample strict interior circles inside the selected zones
+      const selectedIds = zoneFilter.zoneIds;
+      const sampledIds: number[] = [];
+      if (selectedIds.length <= 4) {
+        sampledIds.push(...selectedIds);
+      } else {
+        const step = (selectedIds.length - 1) / 3;
+        for (let i = 0; i < 4; i++) {
+          sampledIds.push(selectedIds[Math.round(i * step)]);
+        }
+      }
+
+      const circles = sampledIds
+        .map((zId) => findSampleCircleForZone(zoneFilter.dataset, zoneFilter.mode, zId))
+        .filter((c): c is ZoneSampleCircle => c !== null);
+
+      if (circles.length === 0) {
+        return { results: [], totalResults: 0, hasMore: false };
+      }
+
+      const candidateTarget = Math.min(32, Math.max(perPage + 8, 26));
+      const perCircle = Math.max(10, Math.ceil(candidateTarget / circles.length) + 3);
+      const fetches = circles.map(async (circle) => {
+        const params = new URLSearchParams({
+          iconic_taxa: 'Plantae',
+          taxon_id: String(familyTaxonId),
+          verifiable: 'true',
+          quality_grade: 'research',
+          lat: circle.lat.toFixed(3),
+          lng: circle.lng.toFixed(3),
+          radius: String(circle.radiusKm),
+          page: String(page),
+          per_page: String(perCircle),
+        });
+
+        const res = await fetch(
+          `https://api.inaturalist.org/v1/observations/species_counts?${params.toString()}`,
+          { signal }
+        );
+        if (!res.ok) return { total: 0, items: [] as Array<{ count: number; taxon: INatTaxonRaw }> };
+        const json = (await res.json()) as {
+          total_results?: number;
+          results?: Array<{ count: number; taxon: INatTaxonRaw }>;
+        };
+        return {
+          total: json.total_results ?? 0,
+          items: (json.results ?? []).filter((r) => r.taxon && r.taxon.rank === 'species'),
+        };
+      });
+
+      const settled = await Promise.all(fetches);
+      if (signal?.aborted) {
+        return { results: [], totalResults: 0, hasMore: false };
+      }
+
+      const mergedMap = new Map<number, GlobalPlantSearchResult>();
+      const orderedIds: number[] = [];
+      let maxLen = 0;
+
+      for (const bucket of settled) {
+        rawTotal = Math.max(rawTotal, bucket.total);
+        maxLen = Math.max(maxLen, bucket.items.length);
+      }
+
+      for (let idx = 0; idx < maxLen; idx++) {
+        for (const bucket of settled) {
+          const entry = bucket.items[idx];
+          if (!entry) continue;
+          const t = entry.taxon;
+          const existing = mergedMap.get(t.id);
+          if (existing) {
+            existing.observationsCount += entry.count;
+          } else {
+            const mapped = mapInatTaxon(t);
+            mapped.observationsCount = entry.count;
+            mergedMap.set(t.id, mapped);
+            orderedIds.push(t.id);
+          }
+        }
+      }
+
+      candidates = orderedIds.map((id) => mergedMap.get(id)!).slice(0, candidateTarget);
+      hasMoreRaw = page * perCircle < Math.min(rawTotal, 5000);
+    }
+
+    if (signal?.aborted || candidates.length === 0) {
+      return { results: [], totalResults: 0, hasMore: false };
+    }
+
+    // Stream verified plants progressively with 10x concurrency + early stop at `perPage`
+    const verifiedSlots = new Array<GlobalPlantSearchResult | null>(candidates.length).fill(null);
+    let verifiedCount = 0;
+    let nextIdx = 0;
+    let lastEmitCount = 0;
+
+    const emitSnapshot = () => {
+      if (signal?.aborted || !options?.onProgress) return;
+      const list: GlobalPlantSearchResult[] = [];
+      for (let i = 0; i < verifiedSlots.length && list.length < perPage; i++) {
+        const slot = verifiedSlots[i];
+        if (slot) list.push(slot);
+      }
+      if (list.length > lastEmitCount) {
+        lastEmitCount = list.length;
+        options.onProgress(list, rawTotal);
+      }
+    };
+
+    const runWorker = async () => {
+      while (nextIdx < candidates.length) {
+        if (signal?.aborted || verifiedCount >= perPage) return;
+        const idx = nextIdx++;
+        const cand = candidates[idx];
+        const env = await getOrInferClimateEnvelope(cand, zoneFilter.dataset, signal, {
+          needCoordinates: false,
+        });
+        if (signal?.aborted) return;
+        if (envelopeMatchesZoneFilter(env, zoneFilter.mode, zoneFilter.zoneIds)) {
+          verifiedSlots[idx] = {
+            ...cand,
+            verifiedUsdaRange: `${env.minUsdaCode}–${env.maxUsdaCode}`,
+          };
+          verifiedCount++;
+          if (verifiedCount <= 4 || verifiedCount % 3 === 0 || verifiedCount >= perPage) {
+            emitSnapshot();
+          }
+        }
+      }
+    };
+
+    const concurrency = Math.min(10, candidates.length);
+    await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+
+    if (signal?.aborted) {
+      return { results: [], totalResults: 0, hasMore: false };
+    }
+
+    const finalResults: GlobalPlantSearchResult[] = [];
+    for (let i = 0; i < verifiedSlots.length && finalResults.length < perPage; i++) {
+      const slot = verifiedSlots[i];
+      if (slot) finalResults.push(slot);
+    }
+
+    return {
+      results: finalResults,
+      totalResults: trimmed ? finalResults.length : rawTotal,
+      hasMore: hasMoreRaw,
+    };
+  }
+
+  // Unfiltered mode (no zones selected): browse/search all ~400,000+ Plantae species on Earth
+  const params = new URLSearchParams({
+    iconic_taxa: 'Plantae',
+    rank: 'species',
+    is_active: 'true',
+    page: String(page),
+    per_page: String(perPage),
+    order_by: 'observations_count',
+  });
+
+  if (trimmed) {
+    params.set('q', trimmed);
+  }
+
+  if (options?.family && options.family.id !== 'all-plantae') {
+    const taxonId = await resolveFamilyTaxonId(options.family, signal);
+    params.set('taxon_id', String(taxonId));
+  } else if (!trimmed) {
+    params.set('taxon_id', '47126');
+  }
+
+  const inatUrl = `https://api.inaturalist.org/v1/taxa?${params.toString()}`;
+  const inatRes = await fetch(inatUrl, { signal });
+
+  let results: GlobalPlantSearchResult[] = [];
+  let totalResults = 0;
+
+  if (inatRes.ok) {
+    const json = (await inatRes.json()) as {
+      total_results?: number;
+      results?: INatTaxonRaw[];
+    };
+    totalResults = json.total_results ?? 0;
+    results = (json.results ?? []).map(mapInatTaxon);
+  }
+
+  // If searching for a rare botanical name not yet indexed in iNaturalist, fall back to GBIF (~400k+ Plantae)
+  if (trimmed && results.length < 4 && page === 1) {
+    try {
+      const gbifUrl = `https://api.gbif.org/v1/species/search?q=${encodeURIComponent(
+        trimmed
+      )}&highertaxon_key=6&rank=SPECIES&status=ACCEPTED&limit=15`;
+      const gbifRes = await fetch(gbifUrl, { signal });
+      if (gbifRes.ok) {
+        const gJson = (await gbifRes.json()) as {
+          count?: number;
+          results?: GbifSpeciesRaw[];
+        };
+        const existingSci = new Set(results.map((r) => r.scientificName.toLowerCase()));
+        for (const item of gJson.results ?? []) {
+          const sci = item.canonicalName ?? item.scientificName;
+          if (!sci || existingSci.has(sci.toLowerCase())) continue;
+          existingSci.add(sci.toLowerCase());
+
+          const engVernacular = item.vernacularNames?.find(
+            (v) => v.language === 'eng' && v.vernacularName
+          )?.vernacularName;
+
+          results.push({
+            id: `gbif-${item.nubKey ?? item.key}`,
+            gbifKey: item.nubKey ?? item.key,
+            commonName: engVernacular ? titleCase(engVernacular) : sci,
+            scientificName: sci,
+            rank: 'species',
+            observationsCount: 0,
+            family: item.family,
+          });
+        }
+        totalResults = Math.max(totalResults, gJson.count ?? results.length);
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+  }
+
+  return {
+    results,
+    totalResults,
+    hasMore: page * perPage < Math.min(totalResults, 10000),
+  };
+}
+
+/**
+ * Fetches a botanical photograph + fallback URL + Wikipedia link for any curated plant (cached).
+ */
+export async function fetchPlantPhoto(
+  scientificName: string,
+  signal?: AbortSignal
+): Promise<{ url?: string; fallbackUrl?: string; attribution?: string; wikipediaUrl?: string }> {
+  const cached = photoCache.get(scientificName);
+  if (cached) return cached;
+
+  const cleanName = scientificName
+    .replace(/\s+subsp\.\s+\S+/i, '')
+    .replace(/\s+spp\.?/i, '')
+    .replace(/×\s*hybrida/i, '')
+    .replace(/×\s*/g, '')
+    .trim();
+
+  let inatMedium: string | undefined;
+  let inatSquare: string | undefined;
+  let attribution: string | undefined;
+  let wikipediaUrl: string | undefined;
+
+  try {
+    const res = await fetch(
+      `https://api.inaturalist.org/v1/taxa?q=${encodeURIComponent(
+        cleanName
+      )}&iconic_taxa=Plantae&per_page=5`,
+      { signal }
+    );
+    if (res.ok) {
+      const json = (await res.json()) as { results?: INatTaxonRaw[] };
+      const best =
+        json.results?.find(
+          (r) => r.name.toLowerCase() === cleanName.toLowerCase() && r.default_photo?.medium_url
+        ) ??
+        json.results?.find((r) => r.default_photo?.medium_url) ??
+        json.results?.[0];
+
+      inatMedium = best?.default_photo?.medium_url;
+      inatSquare = best?.default_photo?.square_url;
+      attribution = best?.default_photo?.attribution;
+      wikipediaUrl = best?.wikipedia_url;
+    }
+  } catch {
+    // ignore abort/network error
+  }
+
+  let wikiThumb: string | undefined;
+  if (!inatMedium || !wikipediaUrl) {
+    try {
+      const wikiRes = await fetch(
+        `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(
+          cleanName.replace(/\s+/g, '_')
+        )}`,
+        { signal }
+      );
+      if (wikiRes.ok) {
+        const wJson = (await wikiRes.json()) as {
+          thumbnail?: { source?: string };
+          content_urls?: { desktop?: { page?: string } };
+        };
+        wikiThumb = wJson.thumbnail?.source;
+        wikipediaUrl = wikipediaUrl ?? wJson.content_urls?.desktop?.page;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const out = {
+    url: inatMedium ?? wikiThumb ?? inatSquare,
+    fallbackUrl: wikiThumb ?? inatSquare,
+    attribution,
+    wikipediaUrl,
+  };
+  if (out.url || out.wikipediaUrl) {
+    photoCache.set(scientificName, out);
+  }
+  return out;
+}
+
+function inferOriginRegionFromCoords(lat: number, lon: number): OriginRegion {
+  if (lat <= -22 && lat >= -36 && lon >= 15 && lon <= 34) return 'South Africa';
+  if (lat >= 30 && lat <= 46 && lon >= -10 && lon <= 40) return 'Mediterranean';
+  if (Math.abs(lat) <= 23.5) return 'Tropical';
+  if (lon >= 60 && lon <= 155 && lat > 15) return 'Asia';
+  if (lon <= -30) return 'Americas';
+  return 'Temperate';
+}
+
+function inferEncyclopediaGroup(family?: string): EncyclopediaGroup {
+  const f = (family ?? '').toLowerCase();
+  if (f === 'proteaceae' || f === 'restionaceae') return 'proteas';
+  if (
+    f === 'cactaceae' ||
+    f === 'asphodelaceae' ||
+    f === 'crassulaceae' ||
+    f === 'aizoaceae' ||
+    f === 'agavaceae'
+  ) {
+    return 'succulents';
+  }
+  if (
+    f === 'fagaceae' ||
+    f === 'pinaceae' ||
+    f === 'cupressaceae' ||
+    f === 'betulaceae' ||
+    f === 'podocarpaceae' ||
+    f === 'salicaceae' ||
+    f === 'aceraceae' ||
+    f === 'sapindaceae'
+  ) {
+    return 'trees';
+  }
+  if (f === 'lamiaceae' || f === 'apiaceae') return 'herbs';
+  if (f === 'rutaceae' || f === 'musaceae' || f === 'arecaceae' || f === 'anacardiaceae') {
+    return 'fruits';
+  }
+  if (f === 'ericaceae' || f === 'rosaceae' || f === 'hydrangeaceae') return 'shrubs';
+  return 'perennials';
+}
+
+function inferFrostTolerance(minUsdaId: number): FrostTolerance {
+  if (minUsdaId <= 9) return 'Extreme frost';
+  if (minUsdaId <= 16) return 'Frost-hardy';
+  if (minUsdaId <= 19) return 'Light frost';
+  return 'Frost-tender';
+}
+
+/**
+ * Hydrates ANY species from Earth's ~400,000+ Plantae into a complete Zonae PlantProfile:
+ *  1. Matches GBIF Backbone Taxonomy for family/order/class & taxonKey
+ *  2. Fetches up to 300 real wild georeferenced occurrences from GBIF (or iNaturalist fallback)
+ *  3. Samples Zonae's in-memory 0.25° climate grid at every wild coordinate to empirically
+ *     infer the plant's USDA Hardiness Range & Köppen-Geiger climate envelope
+ *  4. Fetches an encyclopedia summary & photo from Wikipedia / iNaturalist
+ */
+export async function hydrateGlobalPlant(
+  item: GlobalPlantSearchResult,
+  dataset: ClimateAtlasDataset,
+  signal?: AbortSignal
+): Promise<PlantProfile> {
+  const cached = hydratedPlantCache.get(item.id);
+  if (cached) return cached;
+
+  // Step 1: Parallel GBIF taxonomic match + Wikipedia summary
+  const [gbifMatch, wikiSummary] = await Promise.all([
+    fetch(
+      `https://api.gbif.org/v1/species/match?kingdom=Plantae&name=${encodeURIComponent(
+        item.scientificName
+      )}`,
+      { signal }
+    )
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null) as Promise<{
+      usageKey?: number;
+      family?: string;
+      order?: string;
+      class?: string;
+      canonicalName?: string;
+    } | null>,
+    fetch(
+      `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(
+        item.scientificName.replace(/\s+/g, '_')
+      )}`,
+      { signal }
+    )
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null) as Promise<{
+      extract?: string;
+      thumbnail?: { source?: string };
+      content_urls?: { desktop?: { page?: string } };
+    } | null>,
+  ]);
+
+  const gbifKey = item.gbifKey ?? gbifMatch?.usageKey;
+  const family = gbifMatch?.family ?? item.family;
+  const order = gbifMatch?.order;
+  const className = gbifMatch?.class;
+
+  // Step 2 & 3: Reuse cached (or freshly inferred) empirical climate envelope with coordinates for map dots
+  const env = await getOrInferClimateEnvelope(
+    { scientificName: item.scientificName, inatId: item.inatId, gbifKey },
+    dataset,
+    signal,
+    { needCoordinates: true }
+  );
+
+  const {
+    sampleCount,
+    minUsdaId,
+    maxUsdaId,
+    minUsdaCode,
+    maxUsdaCode,
+    preferredKoppenCodes,
+    tolerableKoppenCodes,
+    dedupedPoints,
+    centerLat,
+    centerLon,
+  } = env;
+
+  // Infer watering & moisture heuristic from dominant Köppen group
+  const dominantKoppen = preferredKoppenCodes[0];
+  const water =
+    dominantKoppen && dominantKoppen.startsWith('B')
+      ? 'low'
+      : dominantKoppen === 'Af' || dominantKoppen === 'Am' || dominantKoppen === 'Cfb'
+        ? 'high'
+        : 'moderate';
+
+  const originRegion = inferOriginRegionFromCoords(centerLat, centerLon);
+  const encyclopediaGroup = inferEncyclopediaGroup(family);
+
+  const summary =
+    wikiSummary?.extract?.trim() ||
+    `${item.commonName} (${item.scientificName}) is a plant species${
+      family ? ` in the family ${family}` : ''
+    }${order ? ` (order ${order})` : ''}. Its global growing envelope on Zonae is modeled directly from ${
+      sampleCount > 0 ? `${sampleCount} unique wild climate grid sightings` : 'global taxonomic records'
+    }.`;
+
+  const highlights: string[] = [];
+  if (family) highlights.push(`Family: ${family}`);
+  if (order) highlights.push(order);
+  if (item.conservationStatus) highlights.push(titleCase(item.conservationStatus));
+  if (sampleCount > 0) highlights.push(`${sampleCount} wild climate samples`);
+
+  const profile: PlantProfile = {
+    id: item.id,
+    commonName: item.commonName,
+    scientificName: item.scientificName,
+    encyclopediaGroup,
+    category: encyclopediaGroup === 'trees' ? 'tree' : 'perennial',
+    originRegion,
+    nativeOriginLabel: family ? `${family} · Global Wild Distribution` : 'Global Wild Distribution',
+    biome:
+      sampleCount > 0 && dominantKoppen
+        ? `Modeled from wild ${dominantKoppen} habitats`
+        : 'Global Biodiversity Record',
+    accentColor: '#2d7a55',
+    bloomSeason: 'Wild species',
+    frostTolerance: inferFrostTolerance(minUsdaId),
+    heightLabel: className ?? 'Plantae',
+    nativeCenter: { lat: centerLat, lon: centerLon, zoomLevel: 3.4 },
+    hardiness: {
+      minUsdaZoneId: minUsdaId,
+      maxUsdaZoneId: maxUsdaId,
+      minUsdaCode,
+      maxUsdaCode,
+    },
+    preferredKoppenCodes,
+    tolerableKoppenCodes,
+    sunlight: ['full-sun', 'part-shade'],
+    water,
+    summary,
+    cultivationTip:
+      sampleCount > 0
+        ? `Climate envelope inferred from ${sampleCount} distinct 0.25° wild occurrences (USDA ${minUsdaCode}–${maxUsdaCode}${
+            preferredKoppenCodes.length > 0 ? `, primary climates: ${preferredKoppenCodes.join(', ')}` : ''
+          }). Match local soil pH and seasonal rainfall to its wild habitat.`
+        : 'Few georeferenced wild coordinates are currently available in GBIF/iNaturalist for this rare species.',
+    highlights,
+    source: 'global-api',
+    imageUrl: item.mediumImageUrl ?? wikiSummary?.thumbnail?.source ?? item.thumbnailUrl,
+    fallbackImageUrl: item.thumbnailUrl ?? wikiSummary?.thumbnail?.source,
+    imageAttribution: item.imageAttribution,
+    wikipediaUrl: item.wikipediaUrl ?? wikiSummary?.content_urls?.desktop?.page,
+    gbifKey,
+    inatId: item.inatId,
+    taxonomy: { family, order, className },
+    conservationStatus: item.conservationStatus,
+    observationsCount: item.observationsCount,
+    wildObservations: dedupedPoints,
+    inferredFromObservations: sampleCount,
+  };
+
+  hydratedPlantCache.set(item.id, profile);
+  return profile;
+}

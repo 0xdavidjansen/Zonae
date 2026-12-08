@@ -1,0 +1,107 @@
+import type { ReferenceCity } from '../types/climate';
+
+/**
+ * Curated global reference cities & notable botanical hubs across every continent,
+ * with expanded South African botanical landmarks for the SA Flora collection.
+ */
+export const REFERENCE_CITIES: ReferenceCity[] = [
+  // South Africa (Featured Flora Region)
+  { name: 'Cape Town (Kirstenbosch)', country: 'South Africa', lat: -33.99, lon: 18.43, note: 'Cape Floristic Region · Csb' },
+  { name: 'Johannesburg', country: 'South Africa', lat: -26.20, lon: 28.05, note: 'Highveld plateau · Cwb' },
+  { name: 'Durban', country: 'South Africa', lat: -29.86, lon: 31.02, note: 'Subtropical Indian Ocean coast' },
+  { name: 'Pretoria (SANBI)', country: 'South Africa', lat: -25.75, lon: 28.27, note: 'National Botanical Garden' },
+  { name: 'Stellenbosch', country: 'South Africa', lat: -33.93, lon: 18.86, note: 'Cape Winelands · Mediterranean' },
+  { name: 'Knysna', country: 'South Africa', lat: -34.04, lon: 23.05, note: 'Garden Route · Afrotemperate forest' },
+  { name: 'Gqeberha (Port Elizabeth)', country: 'South Africa', lat: -33.96, lon: 25.60, note: 'Eastern Cape coastal transition' },
+  { name: 'Bloemfontein', country: 'South Africa', lat: -29.12, lon: 26.21, note: 'Free State grassland' },
+  { name: 'Springbok (Namaqualand)', country: 'South Africa', lat: -29.66, lon: 17.88, note: 'Succulent Karoo spring blooms' },
+  { name: 'Sutherland', country: 'South Africa', lat: -32.40, lon: 20.66, note: 'Coldest Karoo frost highland' },
+  { name: 'Upington', country: 'South Africa', lat: -28.45, lon: 21.26, note: 'Orange River hot desert' },
+  { name: 'Pietermaritzburg', country: 'South Africa', lat: -29.60, lon: 30.38, note: 'KZN Midlands · Clivia country' },
+  { name: 'Mbombela (Nelspruit)', country: 'South Africa', lat: -25.47, lon: 30.97, note: 'Lowveld National Botanical Garden' },
+  { name: 'Musina (Mapungubwe)', country: 'South Africa', lat: -22.35, lon: 30.04, note: 'Limpopo Valley · Baobab country' },
+  { name: 'Clanwilliam (Cederberg)', country: 'South Africa', lat: -32.18, lon: 18.89, note: 'Rooibos heartland' },
+  { name: 'Graaff-Reinet', country: 'South Africa', lat: -32.25, lon: 24.53, note: 'Great Karoo heartland' },
+
+  // Europe
+  { name: 'London (Kew Gardens)', country: 'United Kingdom', lat: 51.48, lon: -0.29, note: 'Oceanic temperate benchmark' },
+  { name: 'Paris', country: 'France', lat: 48.86, lon: 2.35 },
+  { name: 'Berlin', country: 'Germany', lat: 52.52, lon: 13.41 },
+  { name: 'Munich', country: 'Germany', lat: 48.14, lon: 11.58 },
+  { name: 'Zurich', country: 'Switzerland', lat: 47.37, lon: 8.54 },
+  { name: 'Amsterdam', country: 'Netherlands', lat: 52.37, lon: 4.90 },
+  { name: 'Madrid', country: 'Spain', lat: 40.42, lon: -3.70 },
+  { name: 'Lisbon', country: 'Portugal', lat: 38.72, lon: -9.14 },
+  { name: 'Rome', country: 'Italy', lat: 41.90, lon: 12.50 },
+  { name: 'Athens', country: 'Greece', lat: 37.98, lon: 23.73 },
+  { name: 'Vienna', country: 'Austria', lat: 48.21, lon: 16.37 },
+  { name: 'Warsaw', country: 'Poland', lat: 52.23, lon: 21.01 },
+  { name: 'Stockholm', country: 'Sweden', lat: 59.33, lon: 18.07 },
+  { name: 'Oslo', country: 'Norway', lat: 59.91, lon: 10.75 },
+  { name: 'Reykjavík', country: 'Iceland', lat: 64.15, lon: -21.94, note: 'Subpolar oceanic' },
+  { name: 'Moscow', country: 'Russia', lat: 55.76, lon: 37.62 },
+  { name: 'Istanbul', country: 'Turkey', lat: 41.01, lon: 28.98 },
+
+  // North America
+  { name: 'New York City', country: 'United States', lat: 40.71, lon: -74.01 },
+  { name: 'San Francisco', country: 'United States', lat: 37.77, lon: -122.42, note: 'Cool Mediterranean' },
+  { name: 'Los Angeles', country: 'United States', lat: 34.05, lon: -118.24 },
+  { name: 'Seattle', country: 'United States', lat: 47.61, lon: -122.33 },
+  { name: 'Chicago', country: 'United States', lat: 41.88, lon: -87.63 },
+  { name: 'Minneapolis', country: 'United States', lat: 44.98, lon: -93.27 },
+  { name: 'Denver', country: 'United States', lat: 39.74, lon: -104.99, note: 'High plains steppe' },
+  { name: 'Phoenix', country: 'United States', lat: 33.45, lon: -112.07, note: 'Sonoran hot desert' },
+  { name: 'Austin', country: 'United States', lat: 30.27, lon: -97.74 },
+  { name: 'Atlanta', country: 'United States', lat: 33.75, lon: -84.39 },
+  { name: 'Miami', country: 'United States', lat: 25.76, lon: -80.19, note: 'Tropical monsoon' },
+  { name: 'Fairbanks', country: 'United States', lat: 64.84, lon: -147.72, note: 'Boreal subarctic' },
+  { name: 'Honolulu', country: 'United States', lat: 21.31, lon: -157.86 },
+  { name: 'Vancouver', country: 'Canada', lat: 49.28, lon: -123.12 },
+  { name: 'Toronto', country: 'Canada', lat: 43.65, lon: -79.38 },
+  { name: 'Montreal', country: 'Canada', lat: 45.50, lon: -73.57 },
+  { name: 'Mexico City', country: 'Mexico', lat: 19.43, lon: -99.13, note: 'Subtropical highland' },
+  { name: 'San José', country: 'Costa Rica', lat: 9.93, lon: -84.09 },
+
+  // South America
+  { name: 'Bogotá', country: 'Colombia', lat: 4.71, lon: -74.07, note: 'Equatorial highland' },
+  { name: 'Quito', country: 'Ecuador', lat: -0.18, lon: -78.47 },
+  { name: 'Lima', country: 'Peru', lat: -12.05, lon: -77.04 },
+  { name: 'Manaus', country: 'Brazil', lat: -3.12, lon: -60.02, note: 'Amazon rainforest' },
+  { name: 'São Paulo', country: 'Brazil', lat: -23.55, lon: -46.63 },
+  { name: 'Rio de Janeiro', country: 'Brazil', lat: -22.91, lon: -43.17 },
+  { name: 'Santiago', country: 'Chile', lat: -33.45, lon: -70.67 },
+  { name: 'Buenos Aires', country: 'Argentina', lat: -34.60, lon: -58.38 },
+  { name: 'Ushuaia', country: 'Argentina', lat: -54.80, lon: -68.30, note: 'Subpolar Patagonia' },
+
+  // Asia
+  { name: 'Tokyo', country: 'Japan', lat: 35.68, lon: 139.69 },
+  { name: 'Sapporo', country: 'Japan', lat: 43.06, lon: 141.35 },
+  { name: 'Seoul', country: 'South Korea', lat: 37.57, lon: 126.98 },
+  { name: 'Beijing', country: 'China', lat: 39.90, lon: 116.41 },
+  { name: 'Shanghai', country: 'China', lat: 31.23, lon: 121.47 },
+  { name: 'Kunming', country: 'China', lat: 25.04, lon: 102.71, note: 'City of Eternal Spring' },
+  { name: 'Taipei', country: 'Taiwan', lat: 25.03, lon: 121.57 },
+  { name: 'Bangkok', country: 'Thailand', lat: 13.76, lon: 100.50 },
+  { name: 'Singapore', country: 'Singapore', lat: 1.35, lon: 103.82, note: 'Equatorial rainforest' },
+  { name: 'Jakarta', country: 'Indonesia', lat: -6.21, lon: 106.85 },
+  { name: 'Mumbai', country: 'India', lat: 19.08, lon: 72.88 },
+  { name: 'New Delhi', country: 'India', lat: 28.61, lon: 77.21 },
+  { name: 'Bengaluru', country: 'India', lat: 12.97, lon: 77.59 },
+  { name: 'Dubai', country: 'United Arab Emirates', lat: 25.20, lon: 55.27 },
+  { name: 'Yakutsk', country: 'Russia', lat: 62.04, lon: 129.68, note: 'Extreme continental' },
+
+  // Rest of Africa
+  { name: 'Cairo', country: 'Egypt', lat: 30.04, lon: 31.24 },
+  { name: 'Marrakesh', country: 'Morocco', lat: 31.63, lon: -7.98 },
+  { name: 'Nairobi', country: 'Kenya', lat: -1.29, lon: 36.82, note: 'Highland subtropical' },
+  { name: 'Addis Ababa', country: 'Ethiopia', lat: 9.03, lon: 38.74 },
+  { name: 'Lagos', country: 'Nigeria', lat: 6.52, lon: 3.38 },
+
+  // Oceania
+  { name: 'Sydney', country: 'Australia', lat: -33.87, lon: 151.21 },
+  { name: 'Melbourne', country: 'Australia', lat: -37.81, lon: 144.96 },
+  { name: 'Perth', country: 'Australia', lat: -31.95, lon: 115.86 },
+  { name: 'Brisbane', country: 'Australia', lat: -27.47, lon: 153.03 },
+  { name: 'Auckland', country: 'New Zealand', lat: -36.85, lon: 174.76 },
+  { name: 'Christchurch', country: 'New Zealand', lat: -43.53, lon: 172.64 },
+];
