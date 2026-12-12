@@ -37,9 +37,15 @@ import {
   buildViewportProjectionLookup,
   createBaseProjection,
   paintClimateRaster,
+  putPixelsOnCanvas,
   type ProjectionGridLookup,
   type RasterPaintMode,
+  type ViewportLookupParams,
 } from '../utils/mapRenderer';
+import type {
+  MapRasterWorkerRequest,
+  MapRasterWorkerResponse,
+} from '../workers/mapRaster.worker';
 import { formatCoords, formatTemp } from '../utils/temperature';
 import type {
   ClimateLayerMode,
@@ -85,7 +91,7 @@ interface ViewportMetrics {
 interface DetailRasterState {
   rawCanvas: HTMLCanvasElement;
   clippedCanvas: HTMLCanvasElement;
-  lookup: ProjectionGridLookup;
+  lookup: ProjectionGridLookup | null;
   viewKey: string;
   detailScale: number;
   painted: boolean;
@@ -93,6 +99,7 @@ interface DetailRasterState {
 
 const DETAIL_ZOOM_THRESHOLD = 1.25;
 const MAX_DETAIL_PIXELS = 950_000;
+const MAX_WORKER_CUSTOM_GRIDS = 8;
 
 function makeViewKey(vp: ViewportMetrics, t: ZoomTransform): string {
   return `${vp.width}|${vp.height}|${vp.baseScale.toFixed(6)}|${vp.offsetX.toFixed(2)}|${vp.offsetY.toFixed(2)}|${t.k.toFixed(4)}|${t.x.toFixed(2)}|${t.y.toFixed(2)}`;
@@ -119,9 +126,17 @@ export function WorldClimateMap({
 
   const rawRasterCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const clippedRasterCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const baseRasterReadyRef = useRef(false);
   const detailRasterRef = useRef<DetailRasterState | null>(null);
+  const fallbackBaseLookupRef = useRef<ProjectionGridLookup | null>(null);
+  const rasterWorkerRef = useRef<Worker | null>(null);
+  const workerCustomGridIdsRef = useRef<string[]>([]);
+  const baseReqIdRef = useRef(0);
+  const detailReqIdRef = useRef(0);
   const detailTimerRef = useRef<number | null>(null);
   const rafIdRef = useRef<number | null>(null);
+  const scheduleDrawRef = useRef<() => void>(() => {});
+  const repaintOffscreenRasterRef = useRef<() => void>(() => {});
   const scheduleDetailRef = useRef<(delayMs: number) => void>(() => {});
   const zoomBehaviorRef = useRef<ZoomBehavior<HTMLCanvasElement, unknown> | null>(null);
   const transformRef = useRef<ZoomTransform>(zoomIdentity);
@@ -144,10 +159,10 @@ export function WorldClimateMap({
   const hasSuitabilityModel =
     selectedPlant !== null && selectedPlant.preferredKoppenCodes.length > 0;
 
-  // Build projection, lookup, and precompiled Path2D vector layers ONCE (zero per-frame GeoJSON math!)
+  // Build projection and precompiled Path2D vector layers ONCE (zero per-frame GeoJSON math!)
+  // Note: the heavy 1600x840 pixel-to-grid lookup table is built inside mapRaster.worker.ts.
   const {
     projection,
-    lookupTable,
     spherePath,
     graticulePath,
     landPath,
@@ -155,7 +170,6 @@ export function WorldClimateMap({
     projectedCities,
   } = useMemo(() => {
     const proj = createBaseProjection();
-    const lookup = buildProjectionLookup(proj);
     const grat = geoGraticule10();
     const svgGen = geoPath(proj);
 
@@ -174,7 +188,6 @@ export function WorldClimateMap({
 
     return {
       projection: proj,
-      lookupTable: lookup,
       spherePath: sphereP,
       graticulePath: graticuleP,
       landPath: landP,
@@ -182,6 +195,11 @@ export function WorldClimateMap({
       projectedCities: cities,
     };
   }, [dataset.countryBorders, dataset.landFeature]);
+
+  const landPathRef = useRef<Path2D>(landPath);
+  useEffect(() => {
+    landPathRef.current = landPath;
+  }, [landPath]);
 
   // Pre-project wild sightings once per selected plant
   const projectedWildDots = useMemo(() => {
@@ -216,37 +234,29 @@ export function WorldClimateMap({
   const activeRasterSource = useMemo<{
     grid: Uint8Array;
     mode: RasterPaintMode;
+    gridId?: string;
   }>(() => {
     if (hasSuitabilityModel && selectedPlant) {
       const range = getPlantSuitabilityRange(dataset, selectedPlant);
-      return { grid: range.grid, mode: 'suitability' };
+      return { grid: range.grid, mode: 'suitability', gridId: `suitability:${selectedPlant.id}` };
     }
-    if (twinRange) {
-      return { grid: twinRange.grid, mode: 'twin' };
+    if (twinRange && activeLocationFilter) {
+      return {
+        grid: twinRange.grid,
+        mode: 'twin',
+        gridId: `twin:${activeLocationFilter.koppenId}:${activeLocationFilter.usdaId}`,
+      };
     }
     return {
       grid: layerMode === 'koppen' ? dataset.koppenVisual : dataset.usdaVisual,
       mode: layerMode,
     };
-  }, [dataset, hasSuitabilityModel, layerMode, selectedPlant, twinRange]);
+  }, [activeLocationFilter, dataset, hasSuitabilityModel, layerMode, selectedPlant, twinRange]);
 
-  // Repaint & pre-clip the offscreen 1600x840 base raster to landPath ONCE per layer/filter change
-  const repaintOffscreenRaster = useCallback(() => {
-    if (!rawRasterCanvasRef.current) {
-      rawRasterCanvasRef.current = document.createElement('canvas');
-    }
+  const clipBaseRaster = useCallback((rawCanvas: HTMLCanvasElement, path: Path2D) => {
     if (!clippedRasterCanvasRef.current) {
       clippedRasterCanvasRef.current = document.createElement('canvas');
     }
-
-    paintClimateRaster(
-      rawRasterCanvasRef.current,
-      lookupTable,
-      activeRasterSource.grid,
-      activeRasterSource.mode,
-      selectedPlant ? null : highlightedZoneIds
-    );
-
     const clipped = clippedRasterCanvasRef.current;
     if (clipped.width !== BASE_MAP_W || clipped.height !== BASE_MAP_H) {
       clipped.width = BASE_MAP_W;
@@ -257,12 +267,223 @@ export function WorldClimateMap({
 
     cctx.clearRect(0, 0, BASE_MAP_W, BASE_MAP_H);
     cctx.save();
-    cctx.clip(landPath);
+    cctx.clip(path);
     cctx.fillStyle = '#d9e0da';
     cctx.fillRect(0, 0, BASE_MAP_W, BASE_MAP_H);
-    cctx.drawImage(rawRasterCanvasRef.current, 0, 0);
+    cctx.drawImage(rawCanvas, 0, 0);
     cctx.restore();
-  }, [activeRasterSource, highlightedZoneIds, landPath, lookupTable, selectedPlant]);
+    baseRasterReadyRef.current = true;
+  }, []);
+
+  const clipDetailRaster = useCallback(
+    (
+      rawCanvas: HTMLCanvasElement,
+      clippedCanvas: HTMLCanvasElement,
+      dw: number,
+      dh: number,
+      detailScale: number,
+      vp: ViewportMetrics,
+      t: ZoomTransform,
+      path: Path2D
+    ) => {
+      if (clippedCanvas.width !== dw || clippedCanvas.height !== dh) {
+        clippedCanvas.width = dw;
+        clippedCanvas.height = dh;
+      }
+      const cctx = clippedCanvas.getContext('2d');
+      if (!cctx) return;
+
+      cctx.clearRect(0, 0, dw, dh);
+      cctx.save();
+      cctx.scale(detailScale, detailScale);
+      cctx.translate(t.x, t.y);
+      cctx.scale(t.k, t.k);
+      cctx.translate(vp.offsetX, vp.offsetY);
+      cctx.scale(vp.baseScale, vp.baseScale);
+      cctx.clip(path);
+      cctx.setTransform(1, 0, 0, 1, 0, 0);
+      cctx.fillStyle = '#d9e0da';
+      cctx.fillRect(0, 0, dw, dh);
+      cctx.drawImage(rawCanvas, 0, 0);
+      cctx.restore();
+    },
+    []
+  );
+
+  // Keep custom grid cache mirrored between main thread and worker so repeated renders avoid 1MB copies
+  const resolveWorkerGridPayload = useCallback(
+    (source: { grid: Uint8Array; mode: RasterPaintMode; gridId?: string }) => {
+      if (source.mode === 'koppen' || source.mode === 'usda') {
+        return {};
+      }
+      const gridId = source.gridId;
+      if (!gridId) return { grid: source.grid };
+
+      const cache = workerCustomGridIdsRef.current;
+      const existingIdx = cache.indexOf(gridId);
+      if (existingIdx !== -1) {
+        cache.splice(existingIdx, 1);
+        cache.push(gridId);
+        return { gridId };
+      }
+      cache.push(gridId);
+      if (cache.length > MAX_WORKER_CUSTOM_GRIDS) {
+        cache.shift();
+      }
+      return { gridId, grid: source.grid };
+    },
+    []
+  );
+
+  // Spin up dedicated Web Worker for off-main-thread raster lookup & 4x4 B-spline smoothing
+  useEffect(() => {
+    if (typeof Worker === 'undefined') return;
+
+    let worker: Worker;
+    try {
+      worker = new Worker(new URL('../workers/mapRaster.worker.ts', import.meta.url), {
+        type: 'module',
+      });
+    } catch {
+      return;
+    }
+
+    workerCustomGridIdsRef.current = [];
+    rasterWorkerRef.current = worker;
+
+    worker.onmessage = (event: MessageEvent<MapRasterWorkerResponse>) => {
+      const msg = event.data;
+      if (msg.type !== 'raster-result') return;
+
+      if (msg.kind === 'base') {
+        if (msg.requestId !== baseReqIdRef.current) return;
+        if (!rawRasterCanvasRef.current) {
+          rawRasterCanvasRef.current = document.createElement('canvas');
+        }
+        putPixelsOnCanvas(
+          rawRasterCanvasRef.current,
+          new Uint8ClampedArray(msg.pixels),
+          msg.width,
+          msg.height
+        );
+        clipBaseRaster(rawRasterCanvasRef.current, landPathRef.current);
+        scheduleDrawRef.current();
+        return;
+      }
+
+      if (msg.kind === 'detail') {
+        if (msg.requestId !== detailReqIdRef.current) return;
+        const vp = viewportRef.current;
+        const t = transformRef.current;
+        if (t.k <= DETAIL_ZOOM_THRESHOLD || makeViewKey(vp, t) !== msg.viewKey) {
+          return;
+        }
+        const prev = detailRasterRef.current;
+        const rawCanvas = prev?.rawCanvas ?? document.createElement('canvas');
+        const clippedCanvas = prev?.clippedCanvas ?? document.createElement('canvas');
+        putPixelsOnCanvas(
+          rawCanvas,
+          new Uint8ClampedArray(msg.pixels),
+          msg.width,
+          msg.height
+        );
+        clipDetailRaster(
+          rawCanvas,
+          clippedCanvas,
+          msg.width,
+          msg.height,
+          msg.detailScale,
+          vp,
+          t,
+          landPathRef.current
+        );
+        detailRasterRef.current = {
+          rawCanvas,
+          clippedCanvas,
+          lookup: prev?.lookup ?? null,
+          viewKey: msg.viewKey,
+          detailScale: msg.detailScale,
+          painted: true,
+        };
+        scheduleDrawRef.current();
+      }
+    };
+
+    worker.onerror = () => {
+      // Gracefully fall back to synchronous main-thread painting if worker fails to load
+      if (rasterWorkerRef.current === worker) {
+        rasterWorkerRef.current = null;
+      }
+      worker.terminate();
+      if (!baseRasterReadyRef.current) {
+        repaintOffscreenRasterRef.current();
+      }
+    };
+
+    const initMsg: MapRasterWorkerRequest = {
+      type: 'init',
+      koppenVisual: dataset.koppenVisual,
+      usdaVisual: dataset.usdaVisual,
+    };
+    worker.postMessage(initMsg);
+
+    return () => {
+      if (rasterWorkerRef.current === worker) {
+        rasterWorkerRef.current = null;
+      }
+      workerCustomGridIdsRef.current = [];
+      worker.terminate();
+    };
+  }, [clipBaseRaster, clipDetailRaster, dataset.koppenVisual, dataset.usdaVisual]);
+
+  // Repaint & pre-clip the offscreen 1600x840 base raster to landPath ONCE per layer/filter change
+  const repaintOffscreenRaster = useCallback(() => {
+    const activeSet = selectedPlant ? null : highlightedZoneIds;
+    const reqId = ++baseReqIdRef.current;
+    const worker = rasterWorkerRef.current;
+
+    if (worker) {
+      const gridPayload = resolveWorkerGridPayload(activeRasterSource);
+      const msg: MapRasterWorkerRequest = {
+        type: 'render-base',
+        requestId: reqId,
+        mode: activeRasterSource.mode,
+        activeZoneIds: activeSet ? Array.from(activeSet) : null,
+        ...gridPayload,
+      };
+      worker.postMessage(msg);
+      return;
+    }
+
+    // Synchronous main-thread fallback if Web Workers are unavailable
+    if (!rawRasterCanvasRef.current) {
+      rawRasterCanvasRef.current = document.createElement('canvas');
+    }
+    if (!fallbackBaseLookupRef.current) {
+      fallbackBaseLookupRef.current = buildProjectionLookup(projection);
+    }
+    paintClimateRaster(
+      rawRasterCanvasRef.current,
+      fallbackBaseLookupRef.current,
+      activeRasterSource.grid,
+      activeRasterSource.mode,
+      activeSet
+    );
+    clipBaseRaster(rawRasterCanvasRef.current, landPath);
+    scheduleDrawRef.current();
+  }, [
+    activeRasterSource,
+    clipBaseRaster,
+    highlightedZoneIds,
+    landPath,
+    projection,
+    resolveWorkerGridPayload,
+    selectedPlant,
+  ]);
+
+  useEffect(() => {
+    repaintOffscreenRasterRef.current = repaintOffscreenRaster;
+  }, [repaintOffscreenRaster]);
 
   // Build & pre-clip viewport-resolution smoothed raster when zoomed in and idle
   const paintDetailRaster = useCallback(() => {
@@ -270,86 +491,108 @@ export function WorldClimateMap({
     const t = transformRef.current;
 
     if (t.k <= DETAIL_ZOOM_THRESHOLD) {
+      detailReqIdRef.current += 1;
       if (detailRasterRef.current) {
-        detailRasterRef.current.painted = false;
+        detailRasterRef.current = { ...detailRasterRef.current, painted: false };
       }
       return;
     }
 
     const viewKey = makeViewKey(vp, t);
-    let state = detailRasterRef.current;
+    const dpr = window.devicePixelRatio || 1;
+    let detailScale = Math.min(dpr, 1.15);
+    if (vp.width * vp.height * detailScale * detailScale > MAX_DETAIL_PIXELS) {
+      detailScale = Math.sqrt(MAX_DETAIL_PIXELS / Math.max(1, vp.width * vp.height));
+    }
+    const detailWidth = Math.max(1, Math.round(vp.width * detailScale));
+    const detailHeight = Math.max(1, Math.round(vp.height * detailScale));
+    const pixelsPerCell = (BASE_MAP_W / GRID_W) * vp.baseScale * t.k * detailScale;
+    const activeSet = selectedPlant ? null : highlightedZoneIds;
+    const lookupParams: ViewportLookupParams = {
+      detailWidth,
+      detailHeight,
+      detailScale,
+      baseScale: vp.baseScale,
+      offsetX: vp.offsetX,
+      offsetY: vp.offsetY,
+      tx: t.x,
+      ty: t.y,
+      tk: t.k,
+    };
 
-    if (!state || state.viewKey !== viewKey) {
-      const dpr = window.devicePixelRatio || 1;
-      let detailScale = Math.min(dpr, 1.15);
-      if (vp.width * vp.height * detailScale * detailScale > MAX_DETAIL_PIXELS) {
-        detailScale = Math.sqrt(MAX_DETAIL_PIXELS / Math.max(1, vp.width * vp.height));
-      }
-      const detailWidth = Math.max(1, Math.round(vp.width * detailScale));
-      const detailHeight = Math.max(1, Math.round(vp.height * detailScale));
-      const rawCanvas = state?.rawCanvas ?? document.createElement('canvas');
-      const clippedCanvas = state?.clippedCanvas ?? document.createElement('canvas');
-      const lookup = buildViewportProjectionLookup(projection, {
-        detailWidth,
-        detailHeight,
-        detailScale,
-        baseScale: vp.baseScale,
-        offsetX: vp.offsetX,
-        offsetY: vp.offsetY,
-        tx: t.x,
-        ty: t.y,
-        tk: t.k,
-      });
-      state = { rawCanvas, clippedCanvas, lookup, viewKey, detailScale, painted: false };
-      detailRasterRef.current = state;
+    const reqId = ++detailReqIdRef.current;
+    const worker = rasterWorkerRef.current;
+    if (worker) {
+      const gridPayload = resolveWorkerGridPayload(activeRasterSource);
+      const msg: MapRasterWorkerRequest = {
+        type: 'render-detail',
+        requestId: reqId,
+        viewKey,
+        lookupParams,
+        mode: activeRasterSource.mode,
+        activeZoneIds: activeSet ? Array.from(activeSet) : null,
+        pixelsPerCell,
+        ...gridPayload,
+      };
+      worker.postMessage(msg);
+      return;
     }
 
-    const pixelsPerCell = (BASE_MAP_W / GRID_W) * vp.baseScale * t.k * state.detailScale;
+    // Synchronous main-thread fallback if Web Workers are unavailable
+    const prev = detailRasterRef.current;
+    const rawCanvas = prev?.rawCanvas ?? document.createElement('canvas');
+    const clippedCanvas = prev?.clippedCanvas ?? document.createElement('canvas');
+    const lookup =
+      prev && prev.viewKey === viewKey && prev.lookup
+        ? prev.lookup
+        : buildViewportProjectionLookup(projection, lookupParams);
+
     paintClimateRaster(
-      state.rawCanvas,
-      state.lookup,
+      rawCanvas,
+      lookup,
       activeRasterSource.grid,
       activeRasterSource.mode,
-      selectedPlant ? null : highlightedZoneIds,
+      activeSet,
       pixelsPerCell
     );
-
-    // Pre-clip detail canvas once in viewport coordinates so drawViewport() never runs ctx.clip(landPath)!
-    const { width: dw, height: dh } = state.lookup;
-    const clipped = state.clippedCanvas;
-    if (clipped.width !== dw || clipped.height !== dh) {
-      clipped.width = dw;
-      clipped.height = dh;
-    }
-    const cctx = clipped.getContext('2d');
-    if (cctx) {
-      cctx.clearRect(0, 0, dw, dh);
-      cctx.save();
-      cctx.scale(state.detailScale, state.detailScale);
-      cctx.translate(t.x, t.y);
-      cctx.scale(t.k, t.k);
-      cctx.translate(vp.offsetX, vp.offsetY);
-      cctx.scale(vp.baseScale, vp.baseScale);
-      cctx.clip(landPath);
-      cctx.setTransform(1, 0, 0, 1, 0, 0);
-      cctx.fillStyle = '#d9e0da';
-      cctx.fillRect(0, 0, dw, dh);
-      cctx.drawImage(state.rawCanvas, 0, 0);
-      cctx.restore();
-    }
-
-    state.painted = true;
-  }, [activeRasterSource, highlightedZoneIds, landPath, projection, selectedPlant]);
+    clipDetailRaster(
+      rawCanvas,
+      clippedCanvas,
+      lookup.width,
+      lookup.height,
+      detailScale,
+      vp,
+      t,
+      landPath
+    );
+    detailRasterRef.current = {
+      rawCanvas,
+      clippedCanvas,
+      lookup,
+      viewKey,
+      detailScale,
+      painted: true,
+    };
+    scheduleDrawRef.current();
+  }, [
+    activeRasterSource,
+    clipDetailRaster,
+    highlightedZoneIds,
+    landPath,
+    projection,
+    resolveWorkerGridPayload,
+    selectedPlant,
+  ]);
 
   // Ultra-fast 60fps canvas composite draw (zero GeoJSON projection, zero per-frame land clipping!)
   const drawViewport = useCallback(() => {
     const canvas = canvasRef.current;
-    const raster = clippedRasterCanvasRef.current;
-    if (!canvas || !raster) return;
+    if (!canvas) return;
 
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    const raster = clippedRasterCanvasRef.current;
     const dpr = window.devicePixelRatio || 1;
     const { width, height, baseScale, offsetX, offsetY } = viewportRef.current;
     const t = transformRef.current;
@@ -391,8 +634,11 @@ export function WorldClimateMap({
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.drawImage(detail.clippedCanvas, 0, 0, width, height);
       ctx.restore();
-    } else {
+    } else if (baseRasterReadyRef.current && raster) {
       ctx.drawImage(raster, 0, 0, BASE_MAP_W, BASE_MAP_H);
+    } else {
+      ctx.fillStyle = '#d9e0da';
+      ctx.fill(landPath);
     }
 
     // 4. Crisp interior country borders (compiled Path2D)
@@ -406,7 +652,7 @@ export function WorldClimateMap({
     // 5. Delicate coastline ink outline (compiled Path2D)
     ctx.strokeStyle = 'rgba(34, 52, 46, 0.42)';
     ctx.lineWidth = 0.8 * invScale;
-      ctx.lineJoin = 'bevel';
+    ctx.lineJoin = 'bevel';
     ctx.stroke(landPath);
 
     // 6. Outer Natural Earth sphere frame (compiled Path2D)
@@ -564,6 +810,10 @@ export function WorldClimateMap({
     });
   }, [drawViewport]);
 
+  useEffect(() => {
+    scheduleDrawRef.current = scheduleDraw;
+  }, [scheduleDraw]);
+
   // Schedule high-res viewport smoothing pass after zoom/pan/resize settles
   useEffect(() => {
     scheduleDetailRef.current = (delayMs: number) => {
@@ -572,18 +822,18 @@ export function WorldClimateMap({
         detailTimerRef.current = null;
       }
       if (transformRef.current.k <= DETAIL_ZOOM_THRESHOLD) {
+        detailReqIdRef.current += 1;
         if (detailRasterRef.current) {
-          detailRasterRef.current.painted = false;
+          detailRasterRef.current = { ...detailRasterRef.current, painted: false };
         }
         return;
       }
       detailTimerRef.current = window.setTimeout(() => {
         detailTimerRef.current = null;
         paintDetailRaster();
-        scheduleDraw();
       }, delayMs);
     };
-  }, [paintDetailRaster, scheduleDraw]);
+  }, [paintDetailRaster]);
 
   useEffect(() => {
     return () => {
@@ -596,14 +846,18 @@ export function WorldClimateMap({
     };
   }, []);
 
-  // Repaint raster + redraw whenever mode, plant, highlight, borders, graticule, or pin changes
+  // Repaint climate/suitability raster ONLY when layer, filter, plant, or twin overlay changes
   useEffect(() => {
     repaintOffscreenRaster();
     if (transformRef.current.k > DETAIL_ZOOM_THRESHOLD) {
       paintDetailRaster();
     }
+  }, [repaintOffscreenRaster, paintDetailRaster]);
+
+  // Redraw vector overlays (borders, graticule, pin, wild dots) without touching the climate raster
+  useEffect(() => {
     drawViewport();
-  }, [repaintOffscreenRaster, paintDetailRaster, drawViewport]);
+  }, [drawViewport]);
 
   // Handle responsive container sizing
   useEffect(() => {

@@ -1,24 +1,16 @@
 import { geoBounds, geoContains } from 'd3-geo';
 import * as topojson from 'topojson-client';
 import type { Topology, GeometryCollection } from 'topojson-specification';
-import type { Feature, FeatureCollection, Geometry, MultiLineString, Polygon } from 'geojson';
+import type { Feature, FeatureCollection, Geometry, MultiLineString } from 'geojson';
 import { KOPPEN_BY_ID } from '../data/koppenZones';
 import { USDA_BY_ID } from '../data/usdaZones';
 import { REFERENCE_CITIES } from '../data/referenceCities';
 import type { ClimatePointData } from '../types/climate';
+import { GRID_H, GRID_W } from '../utils/gridConstants';
 
-export const GRID_W = 1440;
-export const GRID_H = 720;
+export { GRID_H, GRID_W };
 export const STATS_W = 720;
 export const STATS_H = 360;
-
-/** Tight 0.25° grid bounding box covering mainland South Africa */
-export const SA_GRID_BOUNDS = {
-  minGx: 782,
-  maxGx: 856,
-  minGy: 444,
-  maxGy: 504,
-};
 
 export interface CoverageStats {
   koppen: Record<string, number>;
@@ -48,10 +40,6 @@ export interface ClimateAtlasDataset {
   statsRgba: Uint8ClampedArray;
   /** Cosine-latitude area-weighted global land coverage (%) per zone */
   coverage: CoverageStats;
-  /** Binary 0.25° grid mask (1 = inside mainland South Africa, 0 = outside) */
-  southAfricaMask: Uint8Array;
-  /** Mainland South Africa feature for subtle highlight & quick focus */
-  southAfricaFeature: Feature<Polygon, { name: string }> | null;
   /** Vector 1:50m land geometry for crisp coastline clipping & stroke */
   landFeature: FeatureCollection | Feature;
   /** Vector 1:50m interior country borders */
@@ -132,33 +120,6 @@ function dilateGrid(src: Uint8Array, w: number, h: number, passes: number): Uint
   return cur;
 }
 
-function extractMainlandSouthAfrica(
-  countriesFc: FeatureCollection<Geometry, { name: string }>
-): Feature<Polygon, { name: string }> | null {
-  const saRaw = countriesFc.features.find((f) => f.properties?.name === 'South Africa');
-  if (!saRaw) return null;
-
-  if (saRaw.geometry.type === 'MultiPolygon') {
-    const mainlandRings =
-      saRaw.geometry.coordinates.find((poly) =>
-        poly[0].some((pt) => pt[1] > -36 && pt[1] < -20)
-      ) ?? saRaw.geometry.coordinates[0];
-    return {
-      type: 'Feature',
-      properties: { name: 'South Africa' },
-      geometry: {
-        type: 'Polygon',
-        coordinates: mainlandRings,
-      },
-    };
-  }
-
-  if (saRaw.geometry.type === 'Polygon') {
-    return saRaw as Feature<Polygon, { name: string }>;
-  }
-  return null;
-}
-
 let cachedPromise: Promise<ClimateAtlasDataset> | null = null;
 
 export function loadClimateAtlasDataset(): Promise<ClimateAtlasDataset> {
@@ -212,21 +173,6 @@ export function loadClimateAtlasDataset(): Promise<ClimateAtlasDataset> {
       worldTopo.objects.countries
     ) as unknown as FeatureCollection<Geometry, { name: string }>;
 
-    const southAfricaFeature = extractMainlandSouthAfrica(countriesFc);
-    const southAfricaMask = new Uint8Array(total);
-    if (southAfricaFeature) {
-      for (let gy = SA_GRID_BOUNDS.minGy; gy <= SA_GRID_BOUNDS.maxGy; gy++) {
-        const lat = 90 - (gy + 0.5) / 4;
-        const rowOff = gy * GRID_W;
-        for (let gx = SA_GRID_BOUNDS.minGx; gx <= SA_GRID_BOUNDS.maxGx; gx++) {
-          const lon = (gx + 0.5) / 4 - 180;
-          if (geoContains(southAfricaFeature, [lon, lat])) {
-            southAfricaMask[rowOff + gx] = 1;
-          }
-        }
-      }
-    }
-
     const countries: CountryFeatureEntry[] = countriesFc.features.map((feature) => {
       const bounds = geoBounds(feature);
       return {
@@ -245,8 +191,6 @@ export function loadClimateAtlasDataset(): Promise<ClimateAtlasDataset> {
       usdaVisual,
       statsRgba: statsImg.data,
       coverage,
-      southAfricaMask,
-      southAfricaFeature,
       landFeature,
       countryBorders,
       countries,

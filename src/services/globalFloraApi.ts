@@ -185,11 +185,37 @@ const ENVELOPE_STORAGE_KEY = 'zonae:climate-envelopes:v2';
 const LEGACY_ENVELOPE_STORAGE_KEY = 'zonae:climate-envelopes:v1';
 const MAX_PERSISTED_ENVELOPES = 1200;
 
+const TAXONOMY_STORAGE_KEY = 'zonae:taxonomy-cache:v1';
+const TAXONOMY_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const MAX_PERSISTED_TAXONOMY_PAGES = 150;
+const MAX_PERSISTED_CHILD_COUNTS = 150;
+const MAX_PERSISTED_RESOLVED_TAXA = 250;
+const MAX_PERSISTED_GBIF_KEYS = 300;
+
+interface PersistedTaxonomyStore {
+  children: Record<string, { ts: number; total: number; items: BotanicalTaxonNode[] }>;
+  childCounts: Record<string, { ts: number; counts: Record<string, number> }>;
+  resolved: Record<string, { ts: number; node: BotanicalTaxonNode | null }>;
+  gbifKeys: Record<string, { ts: number; key: number | null }>;
+}
+
+interface InFlightEntry<T> {
+  promise: Promise<T>;
+  controller: AbortController;
+  subscribers: number;
+}
+
+type CircleSpeciesBucket = {
+  total: number;
+  items: Array<{ count: number; taxon: INatTaxonRaw }>;
+  rateLimited: boolean;
+};
+
 const taxonomyChildrenCache = new Map<
   string,
-  { items: BotanicalTaxonNode[]; total: number }
+  { items: BotanicalTaxonNode[]; total: number; ts: number }
 >();
-const resolvedTaxonByNameCache = new Map<string, BotanicalTaxonNode | null>();
+const resolvedTaxonByNameCache = new Map<string, { node: BotanicalTaxonNode | null; ts: number }>();
 const circleSpeciesCache = new Map<
   string,
   { total: number; items: Array<{ count: number; taxon: INatTaxonRaw }> }
@@ -203,18 +229,238 @@ const photoCache = new Map<
   { url?: string; fallbackUrl?: string; attribution?: string; wikipediaUrl?: string }
 >();
 
-// Hydrate compact climate envelope cache once from localStorage for instant repeat filtering
+const GBIF_BACKBONE_KEY = 'd7dddbf4-2cf0-4f39-9b2a-bb099caae36c';
+const gbifChildCountsCache = new Map<string, { counts: Map<string, number>; ts: number }>();
+const gbifTaxonKeyCache = new Map<string, { key: number | null; ts: number }>();
+
+// In-flight deduplication registries (ref-counted abort so concurrent callers never cancel each other)
+const inFlightGbifTaxonKey = new Map<string, InFlightEntry<number | null>>();
+const inFlightGbifChildCounts = new Map<string, InFlightEntry<Map<string, number>>>();
+const inFlightTaxonomyChildren = new Map<
+  string,
+  InFlightEntry<{ items: BotanicalTaxonNode[]; total: number }>
+>();
+const inFlightResolvedTaxon = new Map<string, InFlightEntry<BotanicalTaxonNode | null>>();
+const inFlightCircleSpecies = new Map<string, InFlightEntry<CircleSpeciesBucket>>();
+const inFlightEnvelope = new Map<string, InFlightEntry<InferredClimateEnvelope>>();
+const inFlightHydratePlant = new Map<string, InFlightEntry<PlantProfile>>();
+
+let inatRateLimitedUntil = 0;
+
+function createAbortError(): Error {
+  return new DOMException('The operation was aborted.', 'AbortError');
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  if (signal?.aborted) return Promise.reject(createAbortError());
+  return new Promise((resolve, reject) => {
+    const timer = globalThis.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      globalThis.clearTimeout(timer);
+      reject(createAbortError());
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function parseRetryAfterMs(headerVal: string | null): number | null {
+  if (!headerVal) return null;
+  const secs = Number(headerVal);
+  if (Number.isFinite(secs) && secs >= 0) {
+    return Math.min(4000, Math.round(secs * 1000));
+  }
+  const dateMs = Date.parse(headerVal);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(4000, Math.max(0, dateMs - Date.now()));
+  }
+  return null;
+}
+
+/**
+ * Rate-limit-aware fetch wrapper for iNaturalist & GBIF:
+ *  - Tracks short iNaturalist 429 cooldowns so batch probes skip directly to GBIF fallback
+ *  - Optionally retries once on transient HTTP 429 / 503 with jittered backoff (abortable)
+ */
+async function fetchWithBackoff(
+  url: string,
+  options?: {
+    signal?: AbortSignal;
+    source?: 'inat' | 'gbif' | 'wiki';
+    retries?: number;
+    allowFastSkipOnCooldown?: boolean;
+  }
+): Promise<Response> {
+  const signal = options?.signal;
+  const source = options?.source ?? 'gbif';
+  const maxRetries = options?.retries ?? 1;
+
+  if (source === 'inat') {
+    const remaining = inatRateLimitedUntil - Date.now();
+    if (remaining > 0) {
+      if (options?.allowFastSkipOnCooldown) {
+        return new Response(null, { status: 429, statusText: 'Rate Limit Cooldown' });
+      }
+      await sleepAbortable(Math.min(remaining, 3500), signal);
+    }
+  }
+
+  let attempt = 0;
+  while (true) {
+    const res = await fetch(url, { signal });
+    const isTransient = res.status === 429 || res.status === 503;
+    if (!isTransient) return res;
+
+    const retryHeaderMs = parseRetryAfterMs(res.headers.get('Retry-After'));
+    const waitMs =
+      retryHeaderMs ??
+      (res.status === 429 ? 1100 + Math.floor(Math.random() * 450) : 550);
+
+    if (source === 'inat' && res.status === 429) {
+      inatRateLimitedUntil = Math.max(inatRateLimitedUntil, Date.now() + Math.max(waitMs, 3500));
+    }
+
+    if (attempt >= maxRetries || signal?.aborted) {
+      return res;
+    }
+
+    attempt += 1;
+    await sleepAbortable(waitMs, signal);
+  }
+}
+
+/**
+ * Deduplicates concurrent identical async lookups with ref-counted AbortController cancellation.
+ * A single caller aborting rejects only that caller; the underlying network fetch aborts only
+ * if every active subscriber has aborted.
+ */
+function shareInFlight<T>(
+  map: Map<string, InFlightEntry<T>>,
+  key: string,
+  factory: (signal: AbortSignal) => Promise<T>,
+  callerSignal?: AbortSignal
+): Promise<T> {
+  if (callerSignal?.aborted) {
+    return Promise.reject(createAbortError());
+  }
+
+  let entry = map.get(key);
+  if (!entry) {
+    const controller = new AbortController();
+    const promise = factory(controller.signal).finally(() => {
+      if (map.get(key)?.promise === promise) {
+        map.delete(key);
+      }
+    });
+    // Suppress unhandled rejections if all subscribers abort before the underlying promise settles
+    promise.catch(() => {});
+    entry = { promise, controller, subscribers: 0 };
+    map.set(key, entry);
+  }
+
+  entry.subscribers += 1;
+  const activeEntry = entry;
+
+  if (!callerSignal) {
+    return activeEntry.promise.finally(() => {
+      activeEntry.subscribers = Math.max(0, activeEntry.subscribers - 1);
+    });
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      activeEntry.subscribers = Math.max(0, activeEntry.subscribers - 1);
+      if (activeEntry.subscribers === 0) {
+        activeEntry.controller.abort();
+      }
+      reject(createAbortError());
+    };
+
+    callerSignal.addEventListener('abort', onAbort, { once: true });
+
+    activeEntry.promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        callerSignal.removeEventListener('abort', onAbort);
+        activeEntry.subscribers = Math.max(0, activeEntry.subscribers - 1);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        callerSignal.removeEventListener('abort', onAbort);
+        activeEntry.subscribers = Math.max(0, activeEntry.subscribers - 1);
+        reject(err);
+      }
+    );
+  });
+}
+
+// Hydrate compact climate envelope cache & TTL-backed taxonomy cache once from localStorage
 (() => {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.removeItem(LEGACY_ENVELOPE_STORAGE_KEY);
     const raw = window.localStorage.getItem(ENVELOPE_STORAGE_KEY);
-    if (!raw) return;
-    const parsed = JSON.parse(raw) as Record<string, CompactPersistedEnvelope>;
-    if (parsed && typeof parsed === 'object') {
-      for (const [k, v] of Object.entries(parsed)) {
-        if (v && typeof v.u0 === 'number' && typeof v.u1 === 'number' && Array.isArray(v.pk)) {
-          compactEnvelopeCache.set(k, v);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, CompactPersistedEnvelope>;
+      if (parsed && typeof parsed === 'object') {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (v && typeof v.u0 === 'number' && typeof v.u1 === 'number' && Array.isArray(v.pk)) {
+            compactEnvelopeCache.set(k, v);
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore corrupted storage
+  }
+
+  try {
+    const rawTax = window.localStorage.getItem(TAXONOMY_STORAGE_KEY);
+    if (!rawTax) return;
+    const parsed = JSON.parse(rawTax) as Partial<PersistedTaxonomyStore>;
+    const now = Date.now();
+    const isFresh = (ts: unknown): ts is number =>
+      typeof ts === 'number' && now - ts >= 0 && now - ts < TAXONOMY_CACHE_TTL_MS;
+
+    if (parsed.children && typeof parsed.children === 'object') {
+      for (const [k, v] of Object.entries(parsed.children)) {
+        if (v && isFresh(v.ts) && Array.isArray(v.items) && typeof v.total === 'number') {
+          taxonomyChildrenCache.set(k, { items: v.items, total: v.total, ts: v.ts });
+        }
+      }
+    }
+    if (parsed.childCounts && typeof parsed.childCounts === 'object') {
+      for (const [k, v] of Object.entries(parsed.childCounts)) {
+        if (v && isFresh(v.ts) && v.counts && typeof v.counts === 'object') {
+          const m = new Map<string, number>();
+          for (const [name, cnt] of Object.entries(v.counts)) {
+            if (typeof cnt === 'number' && cnt > 0) m.set(name, cnt);
+          }
+          gbifChildCountsCache.set(k, { counts: m, ts: v.ts });
+        }
+      }
+    }
+    if (parsed.resolved && typeof parsed.resolved === 'object') {
+      for (const [k, v] of Object.entries(parsed.resolved)) {
+        if (v && isFresh(v.ts) && (v.node === null || typeof v.node === 'object')) {
+          resolvedTaxonByNameCache.set(k, { node: v.node, ts: v.ts });
+        }
+      }
+    }
+    if (parsed.gbifKeys && typeof parsed.gbifKeys === 'object') {
+      for (const [k, v] of Object.entries(parsed.gbifKeys)) {
+        if (v && isFresh(v.ts) && (v.key === null || typeof v.key === 'number')) {
+          gbifTaxonKeyCache.set(k, { key: v.key, ts: v.ts });
         }
       }
     }
@@ -236,6 +482,50 @@ function schedulePersistEnvelopes() {
         obj[k] = v;
       }
       window.localStorage.setItem(ENVELOPE_STORAGE_KEY, JSON.stringify(obj));
+    } catch {
+      // ignore quota errors
+    }
+  }, 1200);
+}
+
+let persistTaxonomyTimer: number | null = null;
+function schedulePersistTaxonomyCache() {
+  if (typeof window === 'undefined') return;
+  if (persistTaxonomyTimer !== null) return;
+  persistTaxonomyTimer = window.setTimeout(() => {
+    persistTaxonomyTimer = null;
+    try {
+      const store: PersistedTaxonomyStore = {
+        children: {},
+        childCounts: {},
+        resolved: {},
+        gbifKeys: {},
+      };
+      for (const [k, v] of Array.from(taxonomyChildrenCache.entries()).slice(
+        -MAX_PERSISTED_TAXONOMY_PAGES
+      )) {
+        store.children[k] = { ts: v.ts, total: v.total, items: v.items };
+      }
+      for (const [k, v] of Array.from(gbifChildCountsCache.entries()).slice(
+        -MAX_PERSISTED_CHILD_COUNTS
+      )) {
+        const counts: Record<string, number> = {};
+        for (const [name, cnt] of v.counts.entries()) {
+          counts[name] = cnt;
+        }
+        store.childCounts[k] = { ts: v.ts, counts };
+      }
+      for (const [k, v] of Array.from(resolvedTaxonByNameCache.entries()).slice(
+        -MAX_PERSISTED_RESOLVED_TAXA
+      )) {
+        store.resolved[k] = { ts: v.ts, node: v.node };
+      }
+      for (const [k, v] of Array.from(gbifTaxonKeyCache.entries()).slice(
+        -MAX_PERSISTED_GBIF_KEYS
+      )) {
+        store.gbifKeys[k] = { ts: v.ts, key: v.key };
+      }
+      window.localStorage.setItem(TAXONOMY_STORAGE_KEY, JSON.stringify(store));
     } catch {
       // ignore quota errors
     }
@@ -282,10 +572,6 @@ function mapInatTaxon(t: INatTaxonRaw): GlobalPlantSearchResult {
   };
 }
 
-const GBIF_BACKBONE_KEY = 'd7dddbf4-2cf0-4f39-9b2a-bb099caae36c';
-const gbifChildCountsCache = new Map<string, Map<string, number>>();
-const gbifTaxonKeyCache = new Map<string, number | null>();
-
 async function resolveGbifTaxonKey(
   scientificName: string,
   signal?: AbortSignal
@@ -293,24 +579,33 @@ async function resolveGbifTaxonKey(
   const clean = scientificName.trim();
   const key = clean.toLowerCase();
   if (key === 'angiospermae') return 7707728; // Tracheophyta in GBIF Backbone
-  if (gbifTaxonKeyCache.has(key)) return gbifTaxonKeyCache.get(key) ?? null;
+  const cached = gbifTaxonKeyCache.get(key);
+  if (cached) return cached.key;
 
-  try {
-    const res = await fetch(
-      `https://api.gbif.org/v1/species/match?name=${encodeURIComponent(clean)}&kingdom=Plantae`,
-      { signal }
-    );
-    if (!res.ok) return null;
-    const json = (await res.json()) as { usageKey?: number; kingdomKey?: number };
-    const found =
-      typeof json.usageKey === 'number' && (!json.kingdomKey || json.kingdomKey === 6)
-        ? json.usageKey
-        : null;
-    gbifTaxonKeyCache.set(key, found);
-    return found;
-  } catch {
-    return null;
-  }
+  return shareInFlight(
+    inFlightGbifTaxonKey,
+    key,
+    async (sharedSignal) => {
+      try {
+        const res = await fetchWithBackoff(
+          `https://api.gbif.org/v1/species/match?name=${encodeURIComponent(clean)}&kingdom=Plantae`,
+          { signal: sharedSignal, source: 'gbif', retries: 1 }
+        );
+        if (!res.ok) return null;
+        const json = (await res.json()) as { usageKey?: number; kingdomKey?: number };
+        const found =
+          typeof json.usageKey === 'number' && (!json.kingdomKey || json.kingdomKey === 6)
+            ? json.usageKey
+            : null;
+        gbifTaxonKeyCache.set(key, { key: found, ts: Date.now() });
+        schedulePersistTaxonomyCache();
+        return found;
+      } catch {
+        return null;
+      }
+    },
+    signal
+  );
 }
 
 /**
@@ -326,59 +621,69 @@ async function fetchGbifChildSpeciesCounts(
   if (!parentName) return empty;
   const cacheKey = `${parentName.toLowerCase()}:${childRank}`;
   const cached = gbifChildCountsCache.get(cacheKey);
-  if (cached) return cached;
+  if (cached) return cached.counts;
 
-  const parentKey = await resolveGbifTaxonKey(parentName, signal);
-  if (!parentKey) return empty;
+  return shareInFlight(
+    inFlightGbifChildCounts,
+    cacheKey,
+    async (sharedSignal) => {
+      const parentKey = await resolveGbifTaxonKey(parentName, sharedSignal);
+      if (!parentKey) return empty;
 
-  const gbifRank = childRank.toUpperCase();
-  try {
-    const [childrenRes, facetRes] = await Promise.all([
-      fetch(
-        `https://api.gbif.org/v1/species/search?datasetKey=${GBIF_BACKBONE_KEY}&highertaxon_key=${parentKey}&rank=${gbifRank}&status=ACCEPTED&limit=300`,
-        { signal }
-      ),
-      fetch(
-        `https://api.gbif.org/v1/species/search?datasetKey=${GBIF_BACKBONE_KEY}&highertaxon_key=${parentKey}&rank=SPECIES&status=ACCEPTED&facet=highertaxon_key&facetLimit=500&limit=0`,
-        { signal }
-      ),
-    ]);
+      const gbifRank = childRank.toUpperCase();
+      try {
+        const [childrenRes, facetRes] = await Promise.all([
+          fetchWithBackoff(
+            `https://api.gbif.org/v1/species/search?datasetKey=${GBIF_BACKBONE_KEY}&highertaxon_key=${parentKey}&rank=${gbifRank}&status=ACCEPTED&limit=300`,
+            { signal: sharedSignal, source: 'gbif', retries: 1 }
+          ),
+          fetchWithBackoff(
+            `https://api.gbif.org/v1/species/search?datasetKey=${GBIF_BACKBONE_KEY}&highertaxon_key=${parentKey}&rank=SPECIES&status=ACCEPTED&facet=highertaxon_key&facetLimit=500&limit=0`,
+            { signal: sharedSignal, source: 'gbif', retries: 1 }
+          ),
+        ]);
 
-    const facetCounts = new Map<number, number>();
-    if (facetRes.ok) {
-      const fJson = (await facetRes.json()) as {
-        facets?: Array<{ counts?: Array<{ name?: string; count?: number }> }>;
-      };
-      for (const entry of fJson.facets?.[0]?.counts ?? []) {
-        const k = Number(entry.name);
-        if (Number.isFinite(k) && typeof entry.count === 'number') {
-          facetCounts.set(k, entry.count);
+        const facetCounts = new Map<number, number>();
+        if (facetRes.ok) {
+          const fJson = (await facetRes.json()) as {
+            facets?: Array<{ counts?: Array<{ name?: string; count?: number }> }>;
+          };
+          for (const entry of fJson.facets?.[0]?.counts ?? []) {
+            const k = Number(entry.name);
+            if (Number.isFinite(k) && typeof entry.count === 'number') {
+              facetCounts.set(k, entry.count);
+            }
+          }
         }
-      }
-    }
 
-    const byName = new Map<string, number>();
-    if (childrenRes.ok) {
-      const cJson = (await childrenRes.json()) as {
-        results?: Array<{ key?: number; canonicalName?: string; numDescendants?: number }>;
-      };
-      for (const child of cJson.results ?? []) {
-        const name = child.canonicalName?.toLowerCase();
-        if (!name || typeof child.key !== 'number') continue;
-        const exactSpecies = facetCounts.get(child.key);
-        if (typeof exactSpecies === 'number' && exactSpecies > 0) {
-          byName.set(name, exactSpecies);
-        } else if (typeof child.numDescendants === 'number' && child.numDescendants > 0) {
-          byName.set(name, child.numDescendants);
+        const byName = new Map<string, number>();
+        if (childrenRes.ok) {
+          const cJson = (await childrenRes.json()) as {
+            results?: Array<{ key?: number; canonicalName?: string; numDescendants?: number }>;
+          };
+          for (const child of cJson.results ?? []) {
+            const name = child.canonicalName?.toLowerCase();
+            if (!name || typeof child.key !== 'number') continue;
+            const exactSpecies = facetCounts.get(child.key);
+            if (typeof exactSpecies === 'number' && exactSpecies > 0) {
+              byName.set(name, exactSpecies);
+            } else if (typeof child.numDescendants === 'number' && child.numDescendants > 0) {
+              byName.set(name, child.numDescendants);
+            }
+          }
         }
-      }
-    }
 
-    gbifChildCountsCache.set(cacheKey, byName);
-    return byName;
-  } catch {
-    return empty;
-  }
+        if (byName.size > 0) {
+          gbifChildCountsCache.set(cacheKey, { counts: byName, ts: Date.now() });
+          schedulePersistTaxonomyCache();
+        }
+        return byName;
+      } catch {
+        return empty;
+      }
+    },
+    signal
+  );
 }
 
 /**
@@ -404,48 +709,59 @@ export async function fetchBotanicalChildren(
     };
   }
 
-  const params = new URLSearchParams({
-    taxon_id: String(parentId),
-    rank: childRank,
-    is_active: 'true',
-    order_by: 'observations_count',
-    page: String(page),
-    per_page: String(perPage),
-  });
+  const fetched = await shareInFlight(
+    inFlightTaxonomyChildren,
+    cacheKey,
+    async (sharedSignal) => {
+      const params = new URLSearchParams({
+        taxon_id: String(parentId),
+        rank: childRank,
+        is_active: 'true',
+        order_by: 'observations_count',
+        page: String(page),
+        per_page: String(perPage),
+      });
 
-  const [res, speciesCounts] = await Promise.all([
-    fetch(`https://api.inaturalist.org/v1/taxa?${params.toString()}`, {
-      signal: options?.signal,
-    }),
-    fetchGbifChildSpeciesCounts(options?.parentName, childRank, options?.signal),
-  ]);
+      const [res, speciesCounts] = await Promise.all([
+        fetchWithBackoff(`https://api.inaturalist.org/v1/taxa?${params.toString()}`, {
+          signal: sharedSignal,
+          source: 'inat',
+          retries: 1,
+        }),
+        fetchGbifChildSpeciesCounts(options?.parentName, childRank, sharedSignal),
+      ]);
 
-  if (!res.ok) {
-    throw new Error(`Unable to load ${childRank} list (HTTP ${res.status})`);
-  }
+      if (!res.ok) {
+        throw new Error(`Unable to load ${childRank} list (HTTP ${res.status})`);
+      }
 
-  const json = (await res.json()) as {
-    total_results?: number;
-    results?: INatTaxonRaw[];
-  };
+      const json = (await res.json()) as {
+        total_results?: number;
+        results?: INatTaxonRaw[];
+      };
 
-  const nextRank = getNextBotanicalRank(childRank);
-  const items: BotanicalTaxonNode[] = (json.results ?? []).filter(isPlantaeTaxon).map((t) => ({
-    id: t.id,
-    name: t.name,
-    commonName: t.preferred_common_name ? titleCase(t.preferred_common_name) : t.name,
-    rank: childRank,
-    childRank: nextRank,
-    speciesCount: speciesCounts.get(t.name.toLowerCase()),
-  }));
+      const nextRank = getNextBotanicalRank(childRank);
+      const items: BotanicalTaxonNode[] = (json.results ?? []).filter(isPlantaeTaxon).map((t) => ({
+        id: t.id,
+        name: t.name,
+        commonName: t.preferred_common_name ? titleCase(t.preferred_common_name) : t.name,
+        rank: childRank,
+        childRank: nextRank,
+        speciesCount: speciesCounts.get(t.name.toLowerCase()),
+      }));
 
-  const total = json.total_results ?? items.length;
-  taxonomyChildrenCache.set(cacheKey, { items, total });
+      const total = json.total_results ?? items.length;
+      taxonomyChildrenCache.set(cacheKey, { items, total, ts: Date.now() });
+      schedulePersistTaxonomyCache();
+      return { items, total };
+    },
+    options?.signal
+  );
 
   return {
-    items,
-    total,
-    hasMore: page * perPage < total,
+    items: fetched.items,
+    total: fetched.total,
+    hasMore: page * perPage < fetched.total,
   };
 }
 
@@ -461,61 +777,75 @@ export async function resolveBotanicalTaxonByName(
   const clean = scientificName.trim();
   if (!clean) return null;
   const cacheKey = `${rank}:${clean.toLowerCase()}`;
-  if (resolvedTaxonByNameCache.has(cacheKey)) {
-    return resolvedTaxonByNameCache.get(cacheKey) ?? null;
+  const cached = resolvedTaxonByNameCache.get(cacheKey);
+  if (cached) {
+    return cached.node;
   }
 
-  const params = new URLSearchParams({
-    q: clean,
-    rank,
-    taxon_id: String(PLANTAE_ROOT_TAXON.id),
-    is_active: 'true',
-    per_page: '6',
-  });
+  return shareInFlight(
+    inFlightResolvedTaxon,
+    cacheKey,
+    async (sharedSignal) => {
+      const params = new URLSearchParams({
+        q: clean,
+        rank,
+        taxon_id: String(PLANTAE_ROOT_TAXON.id),
+        is_active: 'true',
+        per_page: '6',
+      });
 
-  const [res, gbifKey] = await Promise.all([
-    fetch(`https://api.inaturalist.org/v1/taxa?${params.toString()}`, { signal }),
-    resolveGbifTaxonKey(clean, signal),
-  ]);
-  if (!res.ok) return null;
+      const [res, gbifKey] = await Promise.all([
+        fetchWithBackoff(`https://api.inaturalist.org/v1/taxa?${params.toString()}`, {
+          signal: sharedSignal,
+          source: 'inat',
+          retries: 1,
+        }),
+        resolveGbifTaxonKey(clean, sharedSignal),
+      ]);
+      if (!res.ok) return null;
 
-  const json = (await res.json()) as { results?: INatTaxonRaw[] };
-  const plantResults = (json.results ?? []).filter(isPlantaeTaxon);
-  const exact =
-    plantResults.find((t) => t.name.toLowerCase() === clean.toLowerCase()) ?? plantResults[0];
-  if (!exact) {
-    resolvedTaxonByNameCache.set(cacheKey, null);
-    return null;
-  }
+      const json = (await res.json()) as { results?: INatTaxonRaw[] };
+      const plantResults = (json.results ?? []).filter(isPlantaeTaxon);
+      const exact =
+        plantResults.find((t) => t.name.toLowerCase() === clean.toLowerCase()) ?? plantResults[0];
+      if (!exact) {
+        resolvedTaxonByNameCache.set(cacheKey, { node: null, ts: Date.now() });
+        schedulePersistTaxonomyCache();
+        return null;
+      }
 
-  let speciesCount: number | undefined;
-  if (gbifKey) {
-    try {
-      const spRes = await fetch(
-        `https://api.gbif.org/v1/species/search?datasetKey=${GBIF_BACKBONE_KEY}&highertaxon_key=${gbifKey}&rank=SPECIES&status=ACCEPTED&limit=0`,
-        { signal }
-      );
-      if (spRes.ok) {
-        const spJson = (await spRes.json()) as { count?: number };
-        if (typeof spJson.count === 'number' && spJson.count > 0) {
-          speciesCount = spJson.count;
+      let speciesCount: number | undefined;
+      if (gbifKey) {
+        try {
+          const spRes = await fetchWithBackoff(
+            `https://api.gbif.org/v1/species/search?datasetKey=${GBIF_BACKBONE_KEY}&highertaxon_key=${gbifKey}&rank=SPECIES&status=ACCEPTED&limit=0`,
+            { signal: sharedSignal, source: 'gbif', retries: 1 }
+          );
+          if (spRes.ok) {
+            const spJson = (await spRes.json()) as { count?: number };
+            if (typeof spJson.count === 'number' && spJson.count > 0) {
+              speciesCount = spJson.count;
+            }
+          }
+        } catch {
+          // non-fatal
         }
       }
-    } catch {
-      // non-fatal
-    }
-  }
 
-  const node: BotanicalTaxonNode = {
-    id: exact.id,
-    name: exact.name,
-    commonName: exact.preferred_common_name ? titleCase(exact.preferred_common_name) : exact.name,
-    rank,
-    childRank: getNextBotanicalRank(rank),
-    speciesCount,
-  };
-  resolvedTaxonByNameCache.set(cacheKey, node);
-  return node;
+      const node: BotanicalTaxonNode = {
+        id: exact.id,
+        name: exact.name,
+        commonName: exact.preferred_common_name ? titleCase(exact.preferred_common_name) : exact.name,
+        rank,
+        childRank: getNextBotanicalRank(rank),
+        speciesCount,
+      };
+      resolvedTaxonByNameCache.set(cacheKey, { node, ts: Date.now() });
+      schedulePersistTaxonomyCache();
+      return node;
+    },
+    signal
+  );
 }
 
 /** Extra ecological hotspots ensuring every Köppen & USDA zone has a rich sampling anchor */
@@ -715,155 +1045,171 @@ async function getOrInferClimateEnvelope(
     if (cachedCompact) return toFullEnvelope(cachedCompact);
   }
 
-  const rawPoints: WildObservationPoint[] = [];
-  const gbifLimit = 120;
+  return shareInFlight(
+    inFlightEnvelope,
+    cacheKey,
+    async (sharedSignal) => {
+      const rawPoints: WildObservationPoint[] = [];
+      const gbifLimit = 120;
 
-  // 1. Primary: GBIF occurrence search (consistent sample for both filtering & monograph; excludes greenhouse/fossil records)
-  try {
-    const gbifUrl = item.gbifKey
-      ? `https://api.gbif.org/v1/occurrence/search?taxonKey=${item.gbifKey}&hasCoordinate=true&hasGeospatialIssue=false&occurrenceStatus=PRESENT&limit=${gbifLimit}`
-      : `https://api.gbif.org/v1/occurrence/search?scientificName=${encodeURIComponent(
-          item.scientificName
-        )}&kingdomKey=6&hasCoordinate=true&hasGeospatialIssue=false&occurrenceStatus=PRESENT&limit=${gbifLimit}`;
+      // 1. Primary: GBIF occurrence search (consistent sample for both filtering & monograph; excludes greenhouse/fossil records)
+      try {
+        const gbifUrl = item.gbifKey
+          ? `https://api.gbif.org/v1/occurrence/search?taxonKey=${item.gbifKey}&hasCoordinate=true&hasGeospatialIssue=false&occurrenceStatus=PRESENT&limit=${gbifLimit}`
+          : `https://api.gbif.org/v1/occurrence/search?scientificName=${encodeURIComponent(
+              item.scientificName
+            )}&kingdomKey=6&hasCoordinate=true&hasGeospatialIssue=false&occurrenceStatus=PRESENT&limit=${gbifLimit}`;
 
-    const occRes = await fetch(gbifUrl, { signal });
-    if (occRes.ok) {
-      const occJson = (await occRes.json()) as {
-        results?: Array<{
-          decimalLatitude?: number;
-          decimalLongitude?: number;
-          basisOfRecord?: string;
-        }>;
-      };
-      for (const r of occJson.results ?? []) {
-        if (r.basisOfRecord === 'LIVING_SPECIMEN' || r.basisOfRecord === 'FOSSIL_SPECIMEN') {
-          continue;
-        }
-        if (typeof r.decimalLatitude === 'number' && typeof r.decimalLongitude === 'number') {
-          rawPoints.push({ lat: r.decimalLatitude, lon: r.decimalLongitude });
-        }
-      }
-    }
-  } catch {
-    // Fallback below
-  }
-
-  // 2. Only fall back to slower iNaturalist observations if GBIF had very few points (< 8)
-  if (rawPoints.length < 8 && item.inatId && !signal?.aborted) {
-    try {
-      const inatObsRes = await fetch(
-        `https://api.inaturalist.org/v1/observations?taxon_id=${item.inatId}&quality_grade=research&geo=true&per_page=80`,
-        { signal }
-      );
-      if (inatObsRes.ok) {
-        const inatObsJson = (await inatObsRes.json()) as {
-          results?: Array<{ geojson?: { coordinates?: [number, number] } }>;
-        };
-        for (const obs of inatObsJson.results ?? []) {
-          const coords = obs.geojson?.coordinates;
-          if (coords && coords.length === 2) {
-            rawPoints.push({ lat: coords[1], lon: coords[0] });
+        const occRes = await fetchWithBackoff(gbifUrl, {
+          signal: sharedSignal,
+          source: 'gbif',
+          retries: 1,
+        });
+        if (occRes.ok) {
+          const occJson = (await occRes.json()) as {
+            results?: Array<{
+              decimalLatitude?: number;
+              decimalLongitude?: number;
+              basisOfRecord?: string;
+            }>;
+          };
+          for (const r of occJson.results ?? []) {
+            if (r.basisOfRecord === 'LIVING_SPECIMEN' || r.basisOfRecord === 'FOSSIL_SPECIMEN') {
+              continue;
+            }
+            if (typeof r.decimalLatitude === 'number' && typeof r.decimalLongitude === 'number') {
+              rawPoints.push({ lat: r.decimalLatitude, lon: r.decimalLongitude });
+            }
           }
         }
+      } catch {
+        // Fallback below
       }
-    } catch {
-      // ignore
-    }
-  }
 
-  // Deduplicate onto 0.25° climate cells
-  const cellSeen = new Set<string>();
-  const dedupedPoints: WildObservationPoint[] = [];
-  const usdaSamples: number[] = [];
-  const koppenCounts = new Map<KoppenCode, number>();
+      // 2. Only fall back to slower iNaturalist observations if GBIF had very few points (< 8)
+      if (rawPoints.length < 8 && item.inatId && !sharedSignal.aborted) {
+        try {
+          const inatObsRes = await fetchWithBackoff(
+            `https://api.inaturalist.org/v1/observations?taxon_id=${item.inatId}&quality_grade=research&geo=true&per_page=80`,
+            {
+              signal: sharedSignal,
+              source: 'inat',
+              retries: 0,
+              allowFastSkipOnCooldown: true,
+            }
+          );
+          if (inatObsRes.ok) {
+            const inatObsJson = (await inatObsRes.json()) as {
+              results?: Array<{ geojson?: { coordinates?: [number, number] } }>;
+            };
+            for (const obs of inatObsJson.results ?? []) {
+              const coords = obs.geojson?.coordinates;
+              if (coords && coords.length === 2) {
+                rawPoints.push({ lat: coords[1], lon: coords[0] });
+              }
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
 
-  for (const pt of rawPoints) {
-    const cellKey = `${Math.round(pt.lat * 4)},${Math.round(pt.lon * 4)}`;
-    if (cellSeen.has(cellKey)) continue;
-    cellSeen.add(cellKey);
+      // Deduplicate onto 0.25° climate cells
+      const cellSeen = new Set<string>();
+      const dedupedPoints: WildObservationPoint[] = [];
+      const usdaSamples: number[] = [];
+      const koppenCounts = new Map<KoppenCode, number>();
 
-    const climate = getClimateAt(dataset, pt.lat, pt.lon, {
-      includeCountry: false,
-      snapCoastal: true,
-    });
-    if (!climate) continue;
+      for (const pt of rawPoints) {
+        const cellKey = `${Math.round(pt.lat * 4)},${Math.round(pt.lon * 4)}`;
+        if (cellSeen.has(cellKey)) continue;
+        cellSeen.add(cellKey);
 
-    dedupedPoints.push(pt);
-    usdaSamples.push(climate.usda.id);
-    koppenCounts.set(climate.koppen.code, (koppenCounts.get(climate.koppen.code) ?? 0) + 1);
-  }
+        const climate = getClimateAt(dataset, pt.lat, pt.lon, {
+          includeCountry: false,
+          snapCoastal: true,
+        });
+        if (!climate) continue;
 
-  usdaSamples.sort((a, b) => a - b);
-  const sampleCount = usdaSamples.length;
+        dedupedPoints.push(pt);
+        usdaSamples.push(climate.usda.id);
+        koppenCounts.set(climate.koppen.code, (koppenCounts.get(climate.koppen.code) ?? 0) + 1);
+      }
 
-  let minUsdaId = 15;
-  let maxUsdaId = 21;
-  let preferredKoppenCodes: KoppenCode[] = [];
-  let tolerableKoppenCodes: KoppenCode[] = [];
+      usdaSamples.sort((a, b) => a - b);
+      const sampleCount = usdaSamples.length;
 
-  if (sampleCount > 0) {
-    const pLow = usdaSamples[Math.floor(sampleCount * 0.08)];
-    const pHigh = usdaSamples[Math.min(sampleCount - 1, Math.floor(sampleCount * 0.92))];
-    minUsdaId = Math.max(1, pLow);
-    maxUsdaId = Math.min(26, Math.max(minUsdaId, pHigh));
+      let minUsdaId = 15;
+      let maxUsdaId = 21;
+      let preferredKoppenCodes: KoppenCode[] = [];
+      let tolerableKoppenCodes: KoppenCode[] = [];
 
-    const sortedKoppen = Array.from(koppenCounts.entries()).sort((a, b) => b[1] - a[1]);
-    // Never allow a single stray/border observation (count === 1) to add a Köppen zone
-    const minZoneCells = sampleCount >= 20 ? 3 : 2;
-    preferredKoppenCodes = sortedKoppen
-      .filter(
-        ([, count], idx) =>
-          idx === 0 || (count >= minZoneCells && count / sampleCount >= 0.08)
-      )
-      .slice(0, 6)
-      .map(([code]) => code);
-    tolerableKoppenCodes = sortedKoppen
-      .filter(
-        ([code, count]) =>
-          !preferredKoppenCodes.includes(code) &&
-          count >= minZoneCells &&
-          count / sampleCount >= 0.04
-      )
-      .slice(0, 5)
-      .map(([code]) => code);
-  }
+      if (sampleCount > 0) {
+        const pLow = usdaSamples[Math.floor(sampleCount * 0.08)];
+        const pHigh = usdaSamples[Math.min(sampleCount - 1, Math.floor(sampleCount * 0.92))];
+        minUsdaId = Math.max(1, pLow);
+        maxUsdaId = Math.min(26, Math.max(minUsdaId, pHigh));
 
-  let centerLat = 20;
-  let centerLon = 10;
-  if (dedupedPoints.length > 0) {
-    const lats = dedupedPoints.map((p) => p.lat).sort((a, b) => a - b);
-    const lons = dedupedPoints.map((p) => p.lon).sort((a, b) => a - b);
-    centerLat = lats[Math.floor(lats.length / 2)];
-    centerLon = lons[Math.floor(lons.length / 2)];
-  }
+        const sortedKoppen = Array.from(koppenCounts.entries()).sort((a, b) => b[1] - a[1]);
+        // Never allow a single stray/border observation (count === 1) to add a Köppen zone
+        const minZoneCells = sampleCount >= 20 ? 3 : 2;
+        preferredKoppenCodes = sortedKoppen
+          .filter(
+            ([, count], idx) =>
+              idx === 0 || (count >= minZoneCells && count / sampleCount >= 0.08)
+          )
+          .slice(0, 6)
+          .map(([code]) => code);
+        tolerableKoppenCodes = sortedKoppen
+          .filter(
+            ([code, count]) =>
+              !preferredKoppenCodes.includes(code) &&
+              count >= minZoneCells &&
+              count / sampleCount >= 0.04
+          )
+          .slice(0, 5)
+          .map(([code]) => code);
+      }
 
-  const envelope: InferredClimateEnvelope = {
-    sampleCount,
-    minUsdaId,
-    maxUsdaId,
-    minUsdaCode: (USDA_BY_ID[minUsdaId]?.code ?? '8a') as UsdaZoneCode,
-    maxUsdaCode: (USDA_BY_ID[maxUsdaId]?.code ?? '11a') as UsdaZoneCode,
-    preferredKoppenCodes,
-    tolerableKoppenCodes,
-    dedupedPoints,
-    centerLat,
-    centerLon,
-  };
+      let centerLat = 20;
+      let centerLon = 10;
+      if (dedupedPoints.length > 0) {
+        const lats = dedupedPoints.map((p) => p.lat).sort((a, b) => a - b);
+        const lons = dedupedPoints.map((p) => p.lon).sort((a, b) => a - b);
+        centerLat = lats[Math.floor(lats.length / 2)];
+        centerLon = lons[Math.floor(lons.length / 2)];
+      }
 
-  if (!signal?.aborted) {
-    envelopeCache.set(cacheKey, envelope);
-    compactEnvelopeCache.set(cacheKey, {
-      n: sampleCount,
-      u0: minUsdaId,
-      u1: maxUsdaId,
-      pk: preferredKoppenCodes,
-      tk: tolerableKoppenCodes,
-      lat: Number(centerLat.toFixed(2)),
-      lon: Number(centerLon.toFixed(2)),
-    });
-    schedulePersistEnvelopes();
-  }
-  return envelope;
+      const envelope: InferredClimateEnvelope = {
+        sampleCount,
+        minUsdaId,
+        maxUsdaId,
+        minUsdaCode: (USDA_BY_ID[minUsdaId]?.code ?? '8a') as UsdaZoneCode,
+        maxUsdaCode: (USDA_BY_ID[maxUsdaId]?.code ?? '11a') as UsdaZoneCode,
+        preferredKoppenCodes,
+        tolerableKoppenCodes,
+        dedupedPoints,
+        centerLat,
+        centerLon,
+      };
+
+      if (!sharedSignal.aborted) {
+        envelopeCache.set(cacheKey, envelope);
+        compactEnvelopeCache.set(cacheKey, {
+          n: sampleCount,
+          u0: minUsdaId,
+          u1: maxUsdaId,
+          pk: preferredKoppenCodes,
+          tk: tolerableKoppenCodes,
+          lat: Number(centerLat.toFixed(2)),
+          lon: Number(centerLon.toFixed(2)),
+        });
+        schedulePersistEnvelopes();
+      }
+      return envelope;
+    },
+    signal
+  );
 }
 
 function envelopeMatchesZoneFilter(
@@ -1029,9 +1375,10 @@ export async function searchAllEarthPlants(
         order_by: 'observations_count',
       });
 
-      const inatRes = await fetch(`https://api.inaturalist.org/v1/taxa?${params.toString()}`, {
-        signal,
-      });
+      const inatRes = await fetchWithBackoff(
+        `https://api.inaturalist.org/v1/taxa?${params.toString()}`,
+        { signal, source: 'inat', retries: 1 }
+      );
       if (inatRes.ok) {
         const json = (await inatRes.json()) as {
           total_results?: number;
@@ -1044,11 +1391,11 @@ export async function searchAllEarthPlants(
       // Supplement rare queries from GBIF Backbone (when searching all Plantae)
       if (activeTaxonId === PLANTAE_ROOT_TAXON.id && candidates.length < 4 && page === 1 && !signal?.aborted) {
         try {
-          const gbifRes = await fetch(
+          const gbifRes = await fetchWithBackoff(
             `https://api.gbif.org/v1/species/search?q=${encodeURIComponent(
               trimmed
             )}&highertaxon_key=6&rank=SPECIES&status=ACCEPTED&limit=12`,
-            { signal }
+            { signal, source: 'gbif', retries: 1 }
           );
           if (gbifRes.ok) {
             const gJson = (await gbifRes.json()) as {
@@ -1142,54 +1489,70 @@ export async function searchAllEarthPlants(
       const perCircle =
         circles.length > 0 ? Math.max(10, Math.ceil(candidateTarget / circles.length) + 3) : 0;
 
-      const circleFetches = circles.map(async (circle) => {
+      const circleFetches = circles.map((circle) => {
         const cacheKey = `${activeTaxonId}:${circle.lat.toFixed(2)}:${circle.lng.toFixed(2)}:${circle.radiusKm}:${page}:${perCircle}`;
         const cached = circleSpeciesCache.get(cacheKey);
-        if (cached) return { ...cached, rateLimited: false };
+        if (cached) return Promise.resolve({ ...cached, rateLimited: false });
 
-        const params = new URLSearchParams({
-          iconic_taxa: 'Plantae',
-          taxon_id: String(activeTaxonId),
-          verifiable: 'true',
-          quality_grade: 'research',
-          lat: circle.lat.toFixed(3),
-          lng: circle.lng.toFixed(3),
-          radius: String(circle.radiusKm),
-          page: String(page),
-          per_page: String(perCircle),
-        });
+        return shareInFlight(
+          inFlightCircleSpecies,
+          cacheKey,
+          async (sharedSignal): Promise<CircleSpeciesBucket> => {
+            const params = new URLSearchParams({
+              iconic_taxa: 'Plantae',
+              taxon_id: String(activeTaxonId),
+              verifiable: 'true',
+              quality_grade: 'research',
+              lat: circle.lat.toFixed(3),
+              lng: circle.lng.toFixed(3),
+              radius: String(circle.radiusKm),
+              page: String(page),
+              per_page: String(perCircle),
+            });
 
-        try {
-          const res = await fetch(
-            `https://api.inaturalist.org/v1/observations/species_counts?${params.toString()}`,
-            { signal }
-          );
-          if (!res.ok) {
-            return {
-              total: 0,
-              items: [] as Array<{ count: number; taxon: INatTaxonRaw }>,
-              rateLimited: res.status === 429,
-            };
-          }
-          const json = (await res.json()) as {
-            total_results?: number;
-            results?: Array<{ count: number; taxon: INatTaxonRaw }>;
-          };
-          const out = {
-            total: json.total_results ?? 0,
-            items: (json.results ?? []).filter(
-              (r) => r.taxon && r.taxon.rank === 'species' && isPlantaeTaxon(r.taxon)
-            ),
-          };
-          circleSpeciesCache.set(cacheKey, out);
-          return { ...out, rateLimited: false };
-        } catch {
-          return {
-            total: 0,
-            items: [] as Array<{ count: number; taxon: INatTaxonRaw }>,
-            rateLimited: false,
-          };
-        }
+            try {
+              const res = await fetchWithBackoff(
+                `https://api.inaturalist.org/v1/observations/species_counts?${params.toString()}`,
+                {
+                  signal: sharedSignal,
+                  source: 'inat',
+                  retries: 0,
+                  allowFastSkipOnCooldown: true,
+                }
+              );
+              if (!res.ok) {
+                return {
+                  total: 0,
+                  items: [] as Array<{ count: number; taxon: INatTaxonRaw }>,
+                  rateLimited: res.status === 429,
+                };
+              }
+              const json = (await res.json()) as {
+                total_results?: number;
+                results?: Array<{ count: number; taxon: INatTaxonRaw }>;
+              };
+              const out = {
+                total: json.total_results ?? 0,
+                items: (json.results ?? []).filter(
+                  (r) => r.taxon && r.taxon.rank === 'species' && isPlantaeTaxon(r.taxon)
+                ),
+              };
+              circleSpeciesCache.set(cacheKey, out);
+              return { ...out, rateLimited: false };
+            } catch {
+              return {
+                total: 0,
+                items: [] as Array<{ count: number; taxon: INatTaxonRaw }>,
+                rateLimited: false,
+              };
+            }
+          },
+          signal
+        ).catch(() => ({
+          total: 0,
+          items: [] as Array<{ count: number; taxon: INatTaxonRaw }>,
+          rateLimited: false,
+        }));
       });
 
       // Run global taxon species query in parallel when filtering a specific botanical branch
@@ -1206,9 +1569,9 @@ export async function searchAllEarthPlants(
               page: String(page),
               per_page: String(globalTaxonPerPage),
             });
-            const res = await fetch(
+            const res = await fetchWithBackoff(
               `https://api.inaturalist.org/v1/taxa?${tParams.toString()}`,
-              { signal }
+              { signal, source: 'inat', retries: 1 }
             );
             if (!res.ok) return { total: 0, items: [] as GlobalPlantSearchResult[] };
             const json = (await res.json()) as {
@@ -1399,7 +1762,7 @@ export async function searchAllEarthPlants(
   }
 
   const inatUrl = `https://api.inaturalist.org/v1/taxa?${params.toString()}`;
-  const inatRes = await fetch(inatUrl, { signal });
+  const inatRes = await fetchWithBackoff(inatUrl, { signal, source: 'inat', retries: 1 });
 
   let results: GlobalPlantSearchResult[] = [];
   let totalResults = 0;
@@ -1413,13 +1776,26 @@ export async function searchAllEarthPlants(
     results = (json.results ?? []).filter(isPlantaeTaxon).map(mapInatTaxon);
   }
 
-  // If searching for a rare botanical name not yet indexed in iNaturalist, fall back to GBIF (~400k+ Plantae)
-  if (activeTaxonId === PLANTAE_ROOT_TAXON.id && trimmed && results.length < 4 && page === 1) {
+  // Fall back to GBIF (~400k+ Plantae) for rare botanical names not in iNaturalist OR if iNaturalist rate-limited (429)
+  const shouldUseGbifFallback =
+    activeTaxonId === PLANTAE_ROOT_TAXON.id &&
+    ((trimmed && results.length < 4 && page === 1) || (!inatRes.ok && results.length === 0));
+
+  if (shouldUseGbifFallback && !signal?.aborted) {
     try {
-      const gbifUrl = `https://api.gbif.org/v1/species/search?q=${encodeURIComponent(
-        trimmed
-      )}&highertaxon_key=6&rank=SPECIES&status=ACCEPTED&limit=15`;
-      const gbifRes = await fetch(gbifUrl, { signal });
+      const gbifParams = new URLSearchParams({
+        datasetKey: GBIF_BACKBONE_KEY,
+        highertaxon_key: '6',
+        rank: 'SPECIES',
+        status: 'ACCEPTED',
+        limit: String(trimmed ? 15 : perPage),
+        offset: String((page - 1) * perPage),
+      });
+      if (trimmed) {
+        gbifParams.set('q', trimmed);
+      }
+      const gbifUrl = `https://api.gbif.org/v1/species/search?${gbifParams.toString()}`;
+      const gbifRes = await fetchWithBackoff(gbifUrl, { signal, source: 'gbif', retries: 1 });
       if (gbifRes.ok) {
         const gJson = (await gbifRes.json()) as {
           count?: number;
@@ -1606,139 +1982,148 @@ export async function hydrateGlobalPlant(
   const cached = hydratedPlantCache.get(item.id);
   if (cached) return cached;
 
-  // Step 1: Parallel GBIF taxonomic match + Wikipedia summary
-  const [gbifMatch, wikiSummary] = await Promise.all([
-    fetch(
-      `https://api.gbif.org/v1/species/match?kingdom=Plantae&name=${encodeURIComponent(
-        item.scientificName
-      )}`,
-      { signal }
-    )
-      .then((r) => (r.ok ? r.json() : null))
-      .catch(() => null) as Promise<{
-      usageKey?: number;
-      genus?: string;
-      family?: string;
-      order?: string;
-      class?: string;
-      canonicalName?: string;
-    } | null>,
-    fetch(
-      `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(
-        item.scientificName.replace(/\s+/g, '_')
-      )}`,
-      { signal }
-    )
-      .then((r) => (r.ok ? r.json() : null))
-      .catch(() => null) as Promise<{
-      extract?: string;
-      thumbnail?: { source?: string };
-      content_urls?: { desktop?: { page?: string } };
-    } | null>,
-  ]);
+  return shareInFlight(
+    inFlightHydratePlant,
+    item.id,
+    async (sharedSignal) => {
+      // Step 1: Parallel GBIF taxonomic match + Wikipedia summary
+      const [gbifMatch, wikiSummary] = await Promise.all([
+        fetchWithBackoff(
+          `https://api.gbif.org/v1/species/match?kingdom=Plantae&name=${encodeURIComponent(
+            item.scientificName
+          )}`,
+          { signal: sharedSignal, source: 'gbif', retries: 1 }
+        )
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null) as Promise<{
+          usageKey?: number;
+          genus?: string;
+          family?: string;
+          order?: string;
+          class?: string;
+          canonicalName?: string;
+        } | null>,
+        fetchWithBackoff(
+          `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(
+            item.scientificName.replace(/\s+/g, '_')
+          )}`,
+          { signal: sharedSignal, source: 'wiki', retries: 1 }
+        )
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null) as Promise<{
+          extract?: string;
+          thumbnail?: { source?: string };
+          content_urls?: { desktop?: { page?: string } };
+        } | null>,
+      ]);
 
-  const gbifKey = item.gbifKey ?? gbifMatch?.usageKey;
-  const genus = gbifMatch?.genus ?? item.scientificName.trim().split(/\s+/)[0];
-  const family = gbifMatch?.family ?? item.family;
-  const order = gbifMatch?.order;
-  const className = gbifMatch?.class;
+      const gbifKey = item.gbifKey ?? gbifMatch?.usageKey;
+      const genus = gbifMatch?.genus ?? item.scientificName.trim().split(/\s+/)[0];
+      const family = gbifMatch?.family ?? item.family;
+      const order = gbifMatch?.order;
+      const className = gbifMatch?.class;
 
-  // Step 2 & 3: Reuse cached (or freshly inferred) empirical climate envelope with coordinates for map dots
-  const env = await getOrInferClimateEnvelope(
-    { scientificName: item.scientificName, inatId: item.inatId, gbifKey },
-    dataset,
-    signal,
-    { needCoordinates: true }
-  );
+      // Step 2 & 3: Reuse cached (or freshly inferred) empirical climate envelope with coordinates for map dots
+      const env = await getOrInferClimateEnvelope(
+        { scientificName: item.scientificName, inatId: item.inatId, gbifKey },
+        dataset,
+        sharedSignal,
+        { needCoordinates: true }
+      );
 
-  const {
-    sampleCount,
-    minUsdaId,
-    maxUsdaId,
-    minUsdaCode,
-    maxUsdaCode,
-    preferredKoppenCodes,
-    tolerableKoppenCodes,
-    dedupedPoints,
-    centerLat,
-    centerLon,
-  } = env;
+      const {
+        sampleCount,
+        minUsdaId,
+        maxUsdaId,
+        minUsdaCode,
+        maxUsdaCode,
+        preferredKoppenCodes,
+        tolerableKoppenCodes,
+        dedupedPoints,
+        centerLat,
+        centerLon,
+      } = env;
 
-  // Infer watering & moisture heuristic from dominant Köppen group
-  const dominantKoppen = preferredKoppenCodes[0];
-  const water =
-    dominantKoppen && dominantKoppen.startsWith('B')
-      ? 'low'
-      : dominantKoppen === 'Af' || dominantKoppen === 'Am' || dominantKoppen === 'Cfb'
-        ? 'high'
-        : 'moderate';
+      // Infer watering & moisture heuristic from dominant Köppen group
+      const dominantKoppen = preferredKoppenCodes[0];
+      const water =
+        dominantKoppen && dominantKoppen.startsWith('B')
+          ? 'low'
+          : dominantKoppen === 'Af' || dominantKoppen === 'Am' || dominantKoppen === 'Cfb'
+            ? 'high'
+            : 'moderate';
 
-  const originRegion = inferOriginRegionFromCoords(centerLat, centerLon);
-  const encyclopediaGroup = inferEncyclopediaGroup(family);
+      const originRegion = inferOriginRegionFromCoords(centerLat, centerLon);
+      const encyclopediaGroup = inferEncyclopediaGroup(family);
 
-  const summary =
-    wikiSummary?.extract?.trim() ||
-    `${item.commonName} (${item.scientificName}) is a plant species${
-      family ? ` in the family ${family}` : ''
-    }${order ? ` (order ${order})` : ''}. Its global growing envelope on Zonae is modeled directly from ${
-      sampleCount > 0 ? `${sampleCount} unique wild climate grid sightings` : 'global taxonomic records'
-    }.`;
+      const summary =
+        wikiSummary?.extract?.trim() ||
+        `${item.commonName} (${item.scientificName}) is a plant species${
+          family ? ` in the family ${family}` : ''
+        }${order ? ` (order ${order})` : ''}. Its global growing envelope on Zonae is modeled directly from ${
+          sampleCount > 0 ? `${sampleCount} unique wild climate grid sightings` : 'global taxonomic records'
+        }.`;
 
-  const highlights: string[] = [];
-  if (family) highlights.push(`Family: ${family}`);
-  if (order) highlights.push(order);
-  if (item.conservationStatus) highlights.push(titleCase(item.conservationStatus));
-  if (sampleCount > 0) highlights.push(`${sampleCount} wild climate samples`);
+      const highlights: string[] = [];
+      if (family) highlights.push(`Family: ${family}`);
+      if (order) highlights.push(order);
+      if (item.conservationStatus) highlights.push(titleCase(item.conservationStatus));
+      if (sampleCount > 0) highlights.push(`${sampleCount} wild climate samples`);
 
-  const profile: PlantProfile = {
-    id: item.id,
-    commonName: item.commonName,
-    scientificName: item.scientificName,
-    encyclopediaGroup,
-    category: encyclopediaGroup === 'trees' ? 'tree' : 'perennial',
-    originRegion,
-    nativeOriginLabel: family ? `${family} · Global Wild Distribution` : 'Global Wild Distribution',
-    biome:
-      sampleCount > 0 && dominantKoppen
-        ? `Modeled from wild ${dominantKoppen} habitats`
-        : 'Global Biodiversity Record',
-    accentColor: '#2d7a55',
-    bloomSeason: 'Wild species',
-    frostTolerance: inferFrostTolerance(minUsdaId),
-    heightLabel: className ?? 'Plantae',
-    nativeCenter: { lat: centerLat, lon: centerLon, zoomLevel: 3.4 },
-    hardiness: {
-      minUsdaZoneId: minUsdaId,
-      maxUsdaZoneId: maxUsdaId,
-      minUsdaCode,
-      maxUsdaCode,
+      const profile: PlantProfile = {
+        id: item.id,
+        commonName: item.commonName,
+        scientificName: item.scientificName,
+        encyclopediaGroup,
+        category: encyclopediaGroup === 'trees' ? 'tree' : 'perennial',
+        originRegion,
+        nativeOriginLabel: family ? `${family} · Global Wild Distribution` : 'Global Wild Distribution',
+        biome:
+          sampleCount > 0 && dominantKoppen
+            ? `Modeled from wild ${dominantKoppen} habitats`
+            : 'Global Biodiversity Record',
+        accentColor: '#2d7a55',
+        bloomSeason: 'Wild species',
+        frostTolerance: inferFrostTolerance(minUsdaId),
+        heightLabel: className ?? 'Plantae',
+        nativeCenter: { lat: centerLat, lon: centerLon, zoomLevel: 3.4 },
+        hardiness: {
+          minUsdaZoneId: minUsdaId,
+          maxUsdaZoneId: maxUsdaId,
+          minUsdaCode,
+          maxUsdaCode,
+        },
+        preferredKoppenCodes,
+        tolerableKoppenCodes,
+        sunlight: ['full-sun', 'part-shade'],
+        water,
+        summary,
+        cultivationTip:
+          sampleCount > 0
+            ? `Climate envelope inferred from ${sampleCount} distinct 0.25° wild occurrences (USDA ${minUsdaCode}–${maxUsdaCode}${
+                preferredKoppenCodes.length > 0 ? `, primary climates: ${preferredKoppenCodes.join(', ')}` : ''
+              }). Match local soil pH and seasonal rainfall to its wild habitat.`
+            : 'Few georeferenced wild coordinates are currently available in GBIF/iNaturalist for this rare species.',
+        highlights,
+        source: 'global-api',
+        imageUrl: item.mediumImageUrl ?? wikiSummary?.thumbnail?.source ?? item.thumbnailUrl,
+        fallbackImageUrl: item.thumbnailUrl ?? wikiSummary?.thumbnail?.source,
+        imageAttribution: item.imageAttribution,
+        wikipediaUrl: item.wikipediaUrl ?? wikiSummary?.content_urls?.desktop?.page,
+        gbifKey,
+        inatId: item.inatId,
+        taxonomy: { genus, family, order, className },
+        conservationStatus: item.conservationStatus,
+        observationsCount: item.observationsCount,
+        wildObservations: dedupedPoints,
+        inferredFromObservations: sampleCount,
+      };
+
+      if (!sharedSignal.aborted) {
+        hydratedPlantCache.set(item.id, profile);
+      }
+      return profile;
     },
-    preferredKoppenCodes,
-    tolerableKoppenCodes,
-    sunlight: ['full-sun', 'part-shade'],
-    water,
-    summary,
-    cultivationTip:
-      sampleCount > 0
-        ? `Climate envelope inferred from ${sampleCount} distinct 0.25° wild occurrences (USDA ${minUsdaCode}–${maxUsdaCode}${
-            preferredKoppenCodes.length > 0 ? `, primary climates: ${preferredKoppenCodes.join(', ')}` : ''
-          }). Match local soil pH and seasonal rainfall to its wild habitat.`
-        : 'Few georeferenced wild coordinates are currently available in GBIF/iNaturalist for this rare species.',
-    highlights,
-    source: 'global-api',
-    imageUrl: item.mediumImageUrl ?? wikiSummary?.thumbnail?.source ?? item.thumbnailUrl,
-    fallbackImageUrl: item.thumbnailUrl ?? wikiSummary?.thumbnail?.source,
-    imageAttribution: item.imageAttribution,
-    wikipediaUrl: item.wikipediaUrl ?? wikiSummary?.content_urls?.desktop?.page,
-    gbifKey,
-    inatId: item.inatId,
-    taxonomy: { genus, family, order, className },
-    conservationStatus: item.conservationStatus,
-    observationsCount: item.observationsCount,
-    wildObservations: dedupedPoints,
-    inferredFromObservations: sampleCount,
-  };
-
-  hydratedPlantCache.set(item.id, profile);
-  return profile;
+    signal
+  );
 }

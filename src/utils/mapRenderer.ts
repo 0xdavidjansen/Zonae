@@ -1,7 +1,7 @@
 import { geoNaturalEarth1, type GeoProjection } from 'd3-geo';
 import { KOPPEN_ZONES } from '../data/koppenZones';
 import { USDA_ZONES } from '../data/usdaZones';
-import { GRID_H, GRID_W } from '../services/climateGridService';
+import { GRID_H, GRID_W } from './gridConstants';
 import type { ClimateLayerMode } from '../types/climate';
 
 export const BASE_MAP_W = 1600;
@@ -270,28 +270,20 @@ export function buildViewportProjectionLookup(
 }
 
 /**
- * Paints a visually smoothed climate or plant suitability raster using 4x4 cubic B-spline
- * categorical voting with zoom-adaptive edge anti-aliasing.
+ * Computes RGBA pixel data for a visually smoothed climate or plant suitability raster
+ * using 4x4 cubic B-spline categorical voting with zoom-adaptive edge anti-aliasing.
+ * Pure typed-array computation (safe to run inside a Web Worker).
  */
-export function paintClimateRaster(
-  targetCanvas: HTMLCanvasElement,
+export function renderClimateRasterPixels(
   lookup: ProjectionGridLookup,
   gridData: Uint8Array,
   mode: RasterPaintMode,
   activeZoneIds: Set<number> | null,
   pixelsPerCell = BASE_MAP_W / GRID_W
-): void {
+): Uint8ClampedArray {
   const { width, height, coords } = lookup;
-  if (targetCanvas.width !== width || targetCanvas.height !== height) {
-    targetCanvas.width = width;
-    targetCanvas.height = height;
-  }
-
-  const ctx = targetCanvas.getContext('2d');
-  if (!ctx) return;
-
-  const imageData = ctx.createImageData(width, height);
-  const out32 = new Uint32Array(imageData.data.buffer);
+  const pixels = new Uint8ClampedArray(width * height * 4);
+  const out32 = new Uint32Array(pixels.buffer);
 
   const palette =
     mode === 'koppen'
@@ -475,5 +467,39 @@ export function paintClimateRaster(
     }
   }
 
-  ctx.putImageData(imageData, 0, 0);
+  return pixels;
 }
+
+/**
+ * Writes an RGBA pixel buffer onto an HTMLCanvasElement.
+ */
+export function putPixelsOnCanvas(
+  targetCanvas: HTMLCanvasElement,
+  pixels: Uint8ClampedArray<ArrayBuffer>,
+  width: number,
+  height: number
+): void {
+  if (targetCanvas.width !== width || targetCanvas.height !== height) {
+    targetCanvas.width = width;
+    targetCanvas.height = height;
+  }
+  const ctx = targetCanvas.getContext('2d');
+  if (!ctx) return;
+  ctx.putImageData(new ImageData(pixels, width, height), 0, 0);
+}
+
+/**
+ * Synchronous main-thread fallback that renders and paints a smoothed climate raster.
+ */
+export function paintClimateRaster(
+  targetCanvas: HTMLCanvasElement,
+  lookup: ProjectionGridLookup,
+  gridData: Uint8Array,
+  mode: RasterPaintMode,
+  activeZoneIds: Set<number> | null,
+  pixelsPerCell = BASE_MAP_W / GRID_W
+): void {
+  const pixels = renderClimateRasterPixels(lookup, gridData, mode, activeZoneIds, pixelsPerCell);
+  putPixelsOnCanvas(targetCanvas, pixels as Uint8ClampedArray<ArrayBuffer>, lookup.width, lookup.height);
+}
+
