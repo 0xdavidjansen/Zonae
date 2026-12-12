@@ -63,6 +63,7 @@ export interface BotanicalTaxonNode {
   commonName: string;
   rank: BotanicalRank;
   childRank: BotanicalRank | null;
+  speciesCount?: number;
 }
 
 export const PLANTAE_ROOT_TAXON: BotanicalTaxonNode = {
@@ -71,20 +72,21 @@ export const PLANTAE_ROOT_TAXON: BotanicalTaxonNode = {
   commonName: 'All Plants',
   rank: 'kingdom',
   childRank: 'phylum',
+  speciesCount: 285352,
 };
 
 /** Official top-level botanical divisions of Land Plants (Embryophyta) matching APG IV / PPG I */
 export const LAND_PLANT_DIVISIONS: BotanicalTaxonNode[] = [
-  { id: 47125, name: 'Angiospermae', commonName: 'Flowering Plants', rank: 'subphylum', childRank: 'class' },
-  { id: 136329, name: 'Pinopsida', commonName: 'Conifers', rank: 'class', childRank: 'order' },
-  { id: 121943, name: 'Polypodiopsida', commonName: 'Ferns & Horsetails', rank: 'class', childRank: 'order' },
-  { id: 311249, name: 'Bryophyta', commonName: 'Mosses', rank: 'phylum', childRank: 'class' },
-  { id: 64615, name: 'Marchantiophyta', commonName: 'Liverworts', rank: 'phylum', childRank: 'class' },
-  { id: 47623, name: 'Lycopodiopsida', commonName: 'Clubmosses & Spikemosses', rank: 'class', childRank: 'order' },
-  { id: 136336, name: 'Cycadopsida', commonName: 'Cycads', rank: 'class', childRank: 'order' },
-  { id: 151882, name: 'Ginkgoopsida', commonName: 'Ginkgos', rank: 'class', childRank: 'order' },
-  { id: 151883, name: 'Gnetopsida', commonName: 'Gnetophytes', rank: 'class', childRank: 'order' },
-  { id: 56327, name: 'Anthocerotophyta', commonName: 'Hornworts', rank: 'phylum', childRank: 'class' },
+  { id: 47125, name: 'Angiospermae', commonName: 'Flowering Plants', rank: 'subphylum', childRank: 'class', speciesCount: 260045 },
+  { id: 136329, name: 'Pinopsida', commonName: 'Conifers', rank: 'class', childRank: 'order', speciesCount: 699 },
+  { id: 121943, name: 'Polypodiopsida', commonName: 'Ferns & Horsetails', rank: 'class', childRank: 'order', speciesCount: 8829 },
+  { id: 311249, name: 'Bryophyta', commonName: 'Mosses', rank: 'phylum', childRank: 'class', speciesCount: 5375 },
+  { id: 64615, name: 'Marchantiophyta', commonName: 'Liverworts', rank: 'phylum', childRank: 'class', speciesCount: 3010 },
+  { id: 47623, name: 'Lycopodiopsida', commonName: 'Clubmosses & Spikemosses', rank: 'class', childRank: 'order', speciesCount: 1369 },
+  { id: 136336, name: 'Cycadopsida', commonName: 'Cycads', rank: 'class', childRank: 'order', speciesCount: 375 },
+  { id: 151882, name: 'Ginkgoopsida', commonName: 'Ginkgos', rank: 'class', childRank: 'order', speciesCount: 1 },
+  { id: 151883, name: 'Gnetopsida', commonName: 'Gnetophytes', rank: 'class', childRank: 'order', speciesCount: 117 },
+  { id: 56327, name: 'Anthocerotophyta', commonName: 'Hornworts', rank: 'phylum', childRank: 'class', speciesCount: 232 },
 ];
 
 function getNextBotanicalRank(rank: BotanicalRank): BotanicalRank | null {
@@ -280,14 +282,114 @@ function mapInatTaxon(t: INatTaxonRaw): GlobalPlantSearchResult {
   };
 }
 
+const GBIF_BACKBONE_KEY = 'd7dddbf4-2cf0-4f39-9b2a-bb099caae36c';
+const gbifChildCountsCache = new Map<string, Map<string, number>>();
+const gbifTaxonKeyCache = new Map<string, number | null>();
+
+async function resolveGbifTaxonKey(
+  scientificName: string,
+  signal?: AbortSignal
+): Promise<number | null> {
+  const clean = scientificName.trim();
+  const key = clean.toLowerCase();
+  if (key === 'angiospermae') return 7707728; // Tracheophyta in GBIF Backbone
+  if (gbifTaxonKeyCache.has(key)) return gbifTaxonKeyCache.get(key) ?? null;
+
+  try {
+    const res = await fetch(
+      `https://api.gbif.org/v1/species/match?name=${encodeURIComponent(clean)}&kingdom=Plantae`,
+      { signal }
+    );
+    if (!res.ok) return null;
+    const json = (await res.json()) as { usageKey?: number; kingdomKey?: number };
+    const found =
+      typeof json.usageKey === 'number' && (!json.kingdomKey || json.kingdomKey === 6)
+        ? json.usageKey
+        : null;
+    gbifTaxonKeyCache.set(key, found);
+    return found;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fetches accepted species counts for every child taxon under a parent in 2 fast GBIF calls (cached),
+ * avoiding extra iNaturalist quota usage.
+ */
+async function fetchGbifChildSpeciesCounts(
+  parentName: string | undefined,
+  childRank: BotanicalRank,
+  signal?: AbortSignal
+): Promise<Map<string, number>> {
+  const empty = new Map<string, number>();
+  if (!parentName) return empty;
+  const cacheKey = `${parentName.toLowerCase()}:${childRank}`;
+  const cached = gbifChildCountsCache.get(cacheKey);
+  if (cached) return cached;
+
+  const parentKey = await resolveGbifTaxonKey(parentName, signal);
+  if (!parentKey) return empty;
+
+  const gbifRank = childRank.toUpperCase();
+  try {
+    const [childrenRes, facetRes] = await Promise.all([
+      fetch(
+        `https://api.gbif.org/v1/species/search?datasetKey=${GBIF_BACKBONE_KEY}&highertaxon_key=${parentKey}&rank=${gbifRank}&status=ACCEPTED&limit=300`,
+        { signal }
+      ),
+      fetch(
+        `https://api.gbif.org/v1/species/search?datasetKey=${GBIF_BACKBONE_KEY}&highertaxon_key=${parentKey}&rank=SPECIES&status=ACCEPTED&facet=highertaxon_key&facetLimit=500&limit=0`,
+        { signal }
+      ),
+    ]);
+
+    const facetCounts = new Map<number, number>();
+    if (facetRes.ok) {
+      const fJson = (await facetRes.json()) as {
+        facets?: Array<{ counts?: Array<{ name?: string; count?: number }> }>;
+      };
+      for (const entry of fJson.facets?.[0]?.counts ?? []) {
+        const k = Number(entry.name);
+        if (Number.isFinite(k) && typeof entry.count === 'number') {
+          facetCounts.set(k, entry.count);
+        }
+      }
+    }
+
+    const byName = new Map<string, number>();
+    if (childrenRes.ok) {
+      const cJson = (await childrenRes.json()) as {
+        results?: Array<{ key?: number; canonicalName?: string; numDescendants?: number }>;
+      };
+      for (const child of cJson.results ?? []) {
+        const name = child.canonicalName?.toLowerCase();
+        if (!name || typeof child.key !== 'number') continue;
+        const exactSpecies = facetCounts.get(child.key);
+        if (typeof exactSpecies === 'number' && exactSpecies > 0) {
+          byName.set(name, exactSpecies);
+        } else if (typeof child.numDescendants === 'number' && child.numDescendants > 0) {
+          byName.set(name, child.numDescendants);
+        }
+      }
+    }
+
+    gbifChildCountsCache.set(cacheKey, byName);
+    return byName;
+  } catch {
+    return empty;
+  }
+}
+
 /**
  * Fetches official child taxa at the next botanical rank (class -> order -> family -> genus)
- * directly from iNaturalist's APG IV / PPG I taxonomy tree, ordered by observations_count.
+ * directly from iNaturalist's APG IV / PPG I taxonomy tree, ordered by observations_count,
+ * enriched in parallel with accepted GBIF species counts.
  */
 export async function fetchBotanicalChildren(
   parentId: number,
   childRank: BotanicalRank,
-  options?: { page?: number; perPage?: number; signal?: AbortSignal }
+  options?: { parentName?: string; page?: number; perPage?: number; signal?: AbortSignal }
 ): Promise<{ items: BotanicalTaxonNode[]; total: number; hasMore: boolean }> {
   const page = options?.page ?? 1;
   const perPage = options?.perPage ?? 18;
@@ -311,9 +413,13 @@ export async function fetchBotanicalChildren(
     per_page: String(perPage),
   });
 
-  const res = await fetch(`https://api.inaturalist.org/v1/taxa?${params.toString()}`, {
-    signal: options?.signal,
-  });
+  const [res, speciesCounts] = await Promise.all([
+    fetch(`https://api.inaturalist.org/v1/taxa?${params.toString()}`, {
+      signal: options?.signal,
+    }),
+    fetchGbifChildSpeciesCounts(options?.parentName, childRank, options?.signal),
+  ]);
+
   if (!res.ok) {
     throw new Error(`Unable to load ${childRank} list (HTTP ${res.status})`);
   }
@@ -330,6 +436,7 @@ export async function fetchBotanicalChildren(
     commonName: t.preferred_common_name ? titleCase(t.preferred_common_name) : t.name,
     rank: childRank,
     childRank: nextRank,
+    speciesCount: speciesCounts.get(t.name.toLowerCase()),
   }));
 
   const total = json.total_results ?? items.length;
@@ -366,7 +473,10 @@ export async function resolveBotanicalTaxonByName(
     per_page: '6',
   });
 
-  const res = await fetch(`https://api.inaturalist.org/v1/taxa?${params.toString()}`, { signal });
+  const [res, gbifKey] = await Promise.all([
+    fetch(`https://api.inaturalist.org/v1/taxa?${params.toString()}`, { signal }),
+    resolveGbifTaxonKey(clean, signal),
+  ]);
   if (!res.ok) return null;
 
   const json = (await res.json()) as { results?: INatTaxonRaw[] };
@@ -378,12 +488,31 @@ export async function resolveBotanicalTaxonByName(
     return null;
   }
 
+  let speciesCount: number | undefined;
+  if (gbifKey) {
+    try {
+      const spRes = await fetch(
+        `https://api.gbif.org/v1/species/search?datasetKey=${GBIF_BACKBONE_KEY}&highertaxon_key=${gbifKey}&rank=SPECIES&status=ACCEPTED&limit=0`,
+        { signal }
+      );
+      if (spRes.ok) {
+        const spJson = (await spRes.json()) as { count?: number };
+        if (typeof spJson.count === 'number' && spJson.count > 0) {
+          speciesCount = spJson.count;
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
   const node: BotanicalTaxonNode = {
     id: exact.id,
     name: exact.name,
     commonName: exact.preferred_common_name ? titleCase(exact.preferred_common_name) : exact.name,
     rank,
     childRank: getNextBotanicalRank(rank),
+    speciesCount,
   };
   resolvedTaxonByNameCache.set(cacheKey, node);
   return node;

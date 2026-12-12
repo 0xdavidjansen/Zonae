@@ -1,7 +1,8 @@
 import { useState, useMemo, useRef, useEffect } from 'react';
-import { Search, Compass, X, MapPin, Loader2 } from 'lucide-react';
+import { Search, X, MapPin, Loader2 } from 'lucide-react';
 import { REFERENCE_CITIES } from '../data/referenceCities';
 import type { ClimateLayerMode, ReferenceCity, TemperatureUnit } from '../types/climate';
+import { ZonaeLogo } from './ZonaeLogo';
 
 interface TopBarProps {
   layerMode: ClimateLayerMode;
@@ -180,11 +181,10 @@ export function TopBar({
     <header className="topbar" role="banner">
       <div className="topbar__brand">
         <div className="brand-emblem" aria-hidden="true">
-          <Compass size={19} strokeWidth={2.1} />
+          <ZonaeLogo size={38} />
         </div>
         <div className="brand-copy">
           <h1 className="brand-title">Zonae</h1>
-          <span className="brand-subtitle">World Climate &amp; Hardiness</span>
         </div>
       </div>
 

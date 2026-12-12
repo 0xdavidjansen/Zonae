@@ -44,6 +44,14 @@ const CHILD_RANK_PLURAL: Record<BotanicalRank, string> = {
 
 const PAGE_SIZE = 18;
 
+function formatSpeciesCount(n?: number): string | null {
+  if (typeof n !== 'number' || n <= 0) return null;
+  if (n >= 100_000) return `${Math.round(n / 1_000)}k`;
+  if (n >= 10_000) return `${(n / 1_000).toFixed(0)}k`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return n.toLocaleString();
+}
+
 export function BotanicalTaxonomyTree({
   selectedTaxon,
   onSelectTaxon,
@@ -73,7 +81,11 @@ export function BotanicalTaxonomyTree({
       };
     });
 
-    fetchBotanicalChildren(node.id, childRank, { page, perPage: PAGE_SIZE })
+    fetchBotanicalChildren(node.id, childRank, {
+      parentName: node.name,
+      page,
+      perPage: PAGE_SIZE,
+    })
       .then((res) => {
         setBranchMap((prev) => {
           const existing = prev[node.id]?.items ?? [];
@@ -167,14 +179,23 @@ export function BotanicalTaxonomyTree({
             type="button"
             className="tax-node-btn"
             onClick={() => onSelectTaxon(node)}
-            title={`${node.commonName}${showLatin ? ` (${node.name})` : ''} · ${RANK_LABELS[node.rank]}`}
+            title={`${node.commonName}${showLatin ? ` (${node.name})` : ''} · ${RANK_LABELS[node.rank]}${
+              node.speciesCount ? ` · ${node.speciesCount.toLocaleString()} species` : ''
+            }`}
             aria-pressed={isSelected}
           >
             <span className="tax-node-common">{node.commonName}</span>
             {showLatin && <em className="tax-node-latin">{node.name}</em>}
           </button>
 
-          <span className="tax-node-rank">{RANK_LABELS[node.rank]}</span>
+          {formatSpeciesCount(node.speciesCount) && (
+            <span
+              className="tax-node-count"
+              title={`${node.speciesCount!.toLocaleString()} plant species`}
+            >
+              {formatSpeciesCount(node.speciesCount)}
+            </span>
+          )}
         </div>
 
         {canExpand && isExpanded && (
@@ -253,7 +274,11 @@ export function BotanicalTaxonomyTree({
               )}
           </span>
           <span className="taxonomy-trigger-btn__meta">
-            {isFiltered ? RANK_LABELS[selectedTaxon.rank] : isOpen ? 'Hide' : 'Browse'}
+            {isFiltered
+              ? formatSpeciesCount(selectedTaxon.speciesCount) ?? (isOpen ? 'Hide' : 'Browse')
+              : isOpen
+                ? 'Hide'
+                : 'Browse'}
           </span>
         </button>
 
@@ -287,12 +312,15 @@ export function BotanicalTaxonomyTree({
                   type="button"
                   className="tax-node-btn"
                   onClick={() => onSelectTaxon(PLANTAE_ROOT_TAXON)}
+                  title={`All Plants (Plantae) · ${PLANTAE_ROOT_TAXON.speciesCount?.toLocaleString()} species`}
                   aria-pressed={!isFiltered}
                 >
                   <span className="tax-node-common">All Plants</span>
                   <em className="tax-node-latin">Plantae</em>
                 </button>
-                <span className="tax-node-rank">Kingdom</span>
+                <span className="tax-node-count">
+                  {formatSpeciesCount(PLANTAE_ROOT_TAXON.speciesCount)}
+                </span>
               </div>
             </li>
             {LAND_PLANT_DIVISIONS.map((div) => renderNode(div, 0))}
