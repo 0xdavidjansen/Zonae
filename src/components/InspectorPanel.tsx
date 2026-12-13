@@ -243,9 +243,15 @@ export function InspectorPanel({
             <div className="inspector-origin-line">
               <span>
                 {selectedPlant.source === 'global-api'
-                  ? selectedPlant.inferredFromObservations
-                    ? `Modeled from ${selectedPlant.inferredFromObservations} wild climate observations`
-                    : 'Global biodiversity taxonomy record'
+                  ? selectedPlant.totalWildSightings &&
+                    selectedPlant.countrySightings &&
+                    selectedPlant.countrySightings.length > 0
+                    ? `${selectedPlant.totalWildSightings.toLocaleString()} wild & naturalized sightings across ${
+                        selectedPlant.countrySightings.length
+                      } ${selectedPlant.countrySightings.length === 1 ? 'country' : 'countries'} (GBIF)`
+                    : selectedPlant.inferredFromObservations
+                      ? `Modeled from ${selectedPlant.inferredFromObservations} wild & naturalized climate samples (GBIF)`
+                      : 'Global biodiversity taxonomy record'
                   : `Native to ${selectedPlant.nativeOriginLabel}`}
               </span>
             </div>
@@ -410,6 +416,25 @@ export function InspectorPanel({
         {/* Botanical Summary & Highlights */}
         <div className="inspector-section">
           <p className="inspector-prose">{selectedPlant.summary}</p>
+          {(selectedPlant.summarySource === 'wikipedia' ||
+            (!selectedPlant.summarySource &&
+              selectedPlant.source === 'global-api' &&
+              Boolean(selectedPlant.wikipediaUrl))) && (
+            <div className="summary-source-meta">
+              <span>Description from</span>
+              {selectedPlant.wikipediaUrl ? (
+                <a
+                  href={selectedPlant.wikipediaUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Wikipedia
+                </a>
+              ) : (
+                <span>Wikipedia</span>
+              )}
+            </div>
+          )}
           {selectedPlant.highlights.length > 0 && (
             <div className="trait-row">
               {selectedPlant.highlights.map((h) => (

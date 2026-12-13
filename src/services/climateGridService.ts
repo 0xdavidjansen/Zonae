@@ -1,7 +1,12 @@
-import { geoBounds, geoContains } from 'd3-geo';
+import { geoArea, geoBounds, geoCentroid, geoContains } from 'd3-geo';
 import * as topojson from 'topojson-client';
 import type { Topology, GeometryCollection } from 'topojson-specification';
 import type { Feature, FeatureCollection, Geometry, MultiLineString } from 'geojson';
+import {
+  ISO_ALPHA2_TO_NUMERIC,
+  TERRITORY_FALLBACK_ANCHORS,
+  getCountryDisplayName,
+} from '../data/isoCountries';
 import { KOPPEN_BY_ID } from '../data/koppenZones';
 import { USDA_BY_ID } from '../data/usdaZones';
 import { REFERENCE_CITIES } from '../data/referenceCities';
@@ -15,6 +20,12 @@ export const STATS_H = 360;
 export interface CoverageStats {
   koppen: Record<string, number>;
   usda: Record<string, number>;
+}
+
+export interface CountryAnchor {
+  name: string;
+  lat: number;
+  lon: number;
 }
 
 interface CountryFeatureEntry {
@@ -46,6 +57,8 @@ export interface ClimateAtlasDataset {
   countryBorders: MultiLineString;
   /** Country lookup index */
   countries: CountryFeatureEntry[];
+  /** Mainland centroid anchors keyed by 3-digit ISO numeric ID (plus "XK" for Kosovo) */
+  countryAnchors?: Record<string, CountryAnchor>;
 }
 
 function loadImagePixels(url: string): Promise<{ width: number; height: number; data: Uint8ClampedArray }> {
@@ -173,10 +186,58 @@ export function loadClimateAtlasDataset(): Promise<ClimateAtlasDataset> {
       worldTopo.objects.countries
     ) as unknown as FeatureCollection<Geometry, { name: string }>;
 
+    const countryAnchors: Record<string, CountryAnchor> = {};
+    const anchorAreas: Record<string, number> = {};
+
     const countries: CountryFeatureEntry[] = countriesFc.features.map((feature) => {
       const bounds = geoBounds(feature);
+      const name = feature.properties?.name ?? 'Unknown Territory';
+
+      const rawId =
+        feature.id !== undefined && feature.id !== null
+          ? String(feature.id).padStart(3, '0')
+          : name === 'Kosovo'
+            ? 'XK'
+            : null;
+
+      if (rawId) {
+        let anchorLon = 0;
+        let anchorLat = 0;
+        let mainArea = 0;
+
+        if (feature.geometry.type === 'MultiPolygon') {
+          let bestCoords = feature.geometry.coordinates[0];
+          let bestArea = -1;
+          for (const polyCoords of feature.geometry.coordinates) {
+            const area = geoArea({ type: 'Polygon', coordinates: polyCoords });
+            if (area > bestArea) {
+              bestArea = area;
+              bestCoords = polyCoords;
+            }
+          }
+          const [lon, lat] = geoCentroid({ type: 'Polygon', coordinates: bestCoords });
+          anchorLon = lon;
+          anchorLat = lat;
+          mainArea = Math.max(0, bestArea);
+        } else {
+          const [lon, lat] = geoCentroid(feature);
+          anchorLon = lon;
+          anchorLat = lat;
+          mainArea = geoArea(feature);
+        }
+
+        if (
+          Number.isFinite(anchorLat) &&
+          Number.isFinite(anchorLon) &&
+          (anchorAreas[rawId] === undefined || mainArea > anchorAreas[rawId])
+        ) {
+          anchorAreas[rawId] = mainArea;
+          countryAnchors[rawId] = { name, lat: anchorLat, lon: anchorLon };
+        }
+      }
+
       return {
-        name: feature.properties?.name ?? 'Unknown Territory',
+        name,
         feature,
         bounds,
         crossesAntimeridian: bounds[0][0] > bounds[1][0],
@@ -194,10 +255,44 @@ export function loadClimateAtlasDataset(): Promise<ClimateAtlasDataset> {
       landFeature,
       countryBorders,
       countries,
+      countryAnchors,
     };
   })();
 
   return cachedPromise;
+}
+
+/**
+ * Resolves an ISO 3166-1 alpha-2 country code (e.g. "NL", "DE", "UA") to its mainland
+ * centroid anchor on Zonae's Natural Earth map.
+ */
+export function getCountryAnchor(
+  dataset: ClimateAtlasDataset,
+  alpha2: string
+): CountryAnchor | null {
+  const code = alpha2.trim().toUpperCase();
+  if (!code) return null;
+
+  const numericId = ISO_ALPHA2_TO_NUMERIC[code];
+  const fromTopo = numericId ? dataset.countryAnchors?.[numericId] : undefined;
+  if (fromTopo) {
+    return {
+      name: getCountryDisplayName(code, fromTopo.name),
+      lat: fromTopo.lat,
+      lon: fromTopo.lon,
+    };
+  }
+
+  const fallback = TERRITORY_FALLBACK_ANCHORS[code];
+  if (fallback) {
+    return {
+      name: getCountryDisplayName(code, fallback.name),
+      lat: fallback.lat,
+      lon: fallback.lon,
+    };
+  }
+
+  return null;
 }
 
 export function findCountryAt(dataset: ClimateAtlasDataset, lat: number, lon: number): string | null {

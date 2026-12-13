@@ -54,6 +54,16 @@ export interface WildObservationPoint {
   lon: number;
 }
 
+export interface CountrySightingCluster {
+  /** ISO 3166-1 alpha-2 country code (e.g. "NL", "DE", "UA") */
+  countryCode: string;
+  countryName: string;
+  /** Exact total wild & naturalized GBIF sightings in this country */
+  count: number;
+  lat: number;
+  lon: number;
+}
+
 export interface PlantProfile {
   id: string;
   commonName: string;
@@ -77,6 +87,7 @@ export interface PlantProfile {
   minSolarGhi?: number;
   maxSummerTempC?: number;
   summary: string;
+  summarySource?: 'wikipedia' | 'generated';
   cultivationTip: string;
   highlights: string[];
   /** Optional metadata populated for live global biodiversity records & photo enrichment */
@@ -96,6 +107,8 @@ export interface PlantProfile {
   conservationStatus?: string;
   observationsCount?: number;
   wildObservations?: WildObservationPoint[];
+  countrySightings?: CountrySightingCluster[];
+  totalWildSightings?: number;
   inferredFromObservations?: number;
 }
 

@@ -24,7 +24,10 @@ import {
   getClimateAt,
   type ClimateAtlasDataset,
 } from '../services/climateGridService';
-import type { LocationClimateFilter } from '../services/globalFloraApi';
+import {
+  fetchCountryWildSightings,
+  type LocationClimateFilter,
+} from '../services/globalFloraApi';
 import {
   evaluatePlantAtLocation,
   getLocationClimateTwinRange,
@@ -52,7 +55,11 @@ import type {
   ClimatePointData,
   TemperatureUnit,
 } from '../types/climate';
-import type { PlantProfile, SurvivalVerdict } from '../types/plant';
+import type {
+  CountrySightingCluster,
+  PlantProfile,
+  SurvivalVerdict,
+} from '../types/plant';
 
 interface WorldClimateMapProps {
   dataset: ClimateAtlasDataset;
@@ -80,6 +87,28 @@ interface HoverTooltipState {
   twinVerdict?: 'exact' | 'close' | 'different';
 }
 
+interface ProjectedCountryCluster extends CountrySightingCluster {
+  mx: number;
+  my: number;
+  label: string;
+}
+
+interface ExpandedCountryState {
+  countryCode: string;
+  countryName: string;
+  totalCount: number;
+  rawFetched: number;
+  points: Array<[number, number]>;
+}
+
+interface HoverClusterState {
+  cluster: ProjectedCountryCluster;
+  x: number;
+  y: number;
+  preferLeft: boolean;
+  preferTop: boolean;
+}
+
 interface ViewportMetrics {
   width: number;
   height: number;
@@ -100,6 +129,13 @@ interface DetailRasterState {
 const DETAIL_ZOOM_THRESHOLD = 1.25;
 const MAX_DETAIL_PIXELS = 950_000;
 const MAX_WORKER_CUSTOM_GRIDS = 8;
+
+function formatCompactSightingCount(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 10_000) return `${Math.round(n / 1_000)}k`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(n);
+}
 
 function makeViewKey(vp: ViewportMetrics, t: ZoomTransform): string {
   return `${vp.width}|${vp.height}|${vp.baseScale.toFixed(6)}|${vp.offsetX.toFixed(2)}|${vp.offsetY.toFixed(2)}|${t.k.toFixed(4)}|${t.x.toFixed(2)}|${t.y.toFixed(2)}`;
@@ -155,9 +191,48 @@ export function WorldClimateMap({
   const [showGraticule, setShowGraticule] = useState(true);
   const [showWildDots, setShowWildDots] = useState(true);
   const [hoverInfo, setHoverInfo] = useState<HoverTooltipState | null>(null);
+  const [hoverClusterState, setHoverClusterState] = useState<
+    (HoverClusterState & { plantId: string | null }) | null
+  >(null);
+  const [expandedState, setExpandedState] = useState<{
+    plantId: string | null;
+    countries: Record<string, ExpandedCountryState>;
+    loading: string[];
+  }>({ plantId: null, countries: {}, loading: [] });
+  const countryExpandAbortsRef = useRef<Map<string, AbortController>>(new Map());
 
+  const activePlantId = selectedPlant?.id ?? null;
   const hasSuitabilityModel =
     selectedPlant !== null && selectedPlant.preferredKoppenCodes.length > 0;
+
+  const expandedCountries = useMemo<Record<string, ExpandedCountryState>>(
+    () => (expandedState.plantId === activePlantId ? expandedState.countries : {}),
+    [activePlantId, expandedState]
+  );
+
+  const loadingCountryCodes = useMemo<Set<string>>(
+    () => new Set(expandedState.plantId === activePlantId ? expandedState.loading : []),
+    [activePlantId, expandedState]
+  );
+
+  const hoverCluster =
+    hoverClusterState && hoverClusterState.plantId === activePlantId ? hoverClusterState : null;
+
+  const setHoverCluster = useCallback(
+    (next: HoverClusterState | null) => {
+      setHoverClusterState(next ? { ...next, plantId: activePlantId } : null);
+    },
+    [activePlantId]
+  );
+
+  // Abort any in-flight per-country sighting fetches when active plant changes or on unmount
+  useEffect(() => {
+    const aborts = countryExpandAbortsRef.current;
+    return () => {
+      for (const ctrl of aborts.values()) ctrl.abort();
+      aborts.clear();
+    };
+  }, [activePlantId]);
 
   // Build projection and precompiled Path2D vector layers ONCE (zero per-frame GeoJSON math!)
   // Note: the heavy 1600x840 pixel-to-grid lookup table is built inside mapRaster.worker.ts.
@@ -201,7 +276,26 @@ export function WorldClimateMap({
     landPathRef.current = landPath;
   }, [landPath]);
 
-  // Pre-project wild sightings once per selected plant
+  // Pre-project country sighting cluster pins (100% of GBIF countries, sorted desc by count)
+  const projectedCountryClusters = useMemo<ProjectedCountryCluster[]>(() => {
+    const clusters = selectedPlant?.countrySightings;
+    if (!clusters || clusters.length === 0) return [];
+    const out: ProjectedCountryCluster[] = [];
+    for (const c of clusters) {
+      const pt = projection([c.lon, c.lat]);
+      if (pt) {
+        out.push({
+          ...c,
+          mx: pt[0],
+          my: pt[1],
+          label: formatCompactSightingCount(c.count),
+        });
+      }
+    }
+    return out;
+  }, [projection, selectedPlant?.countrySightings]);
+
+  // Pre-project fallback wild sightings once per selected plant (used for saved/non-faceted records)
   const projectedWildDots = useMemo(() => {
     const obs = selectedPlant?.wildObservations;
     if (!obs || obs.length === 0) return [];
@@ -212,6 +306,95 @@ export function WorldClimateMap({
     }
     return pts;
   }, [projection, selectedPlant?.wildObservations]);
+
+  const hasCountryClusters = projectedCountryClusters.length > 0;
+
+  const handleToggleCountryCluster = useCallback(
+    (cluster: ProjectedCountryCluster) => {
+      if (!selectedPlant) return;
+      const plantId = selectedPlant.id;
+      const code = cluster.countryCode;
+
+      if (expandedCountries[code]) {
+        setExpandedState((prev) => {
+          if (prev.plantId !== plantId) return prev;
+          const nextCountries = { ...prev.countries };
+          delete nextCountries[code];
+          return { ...prev, countries: nextCountries };
+        });
+        return;
+      }
+
+      if (loadingCountryCodes.has(code)) return;
+
+      const ctrl = new AbortController();
+      countryExpandAbortsRef.current.set(code, ctrl);
+      setExpandedState((prev) => {
+        const base =
+          prev.plantId === plantId
+            ? prev
+            : { plantId, countries: {}, loading: [] };
+        return base.loading.includes(code)
+          ? base
+          : { ...base, loading: [...base.loading, code] };
+      });
+
+      fetchCountryWildSightings(
+        { scientificName: selectedPlant.scientificName, gbifKey: selectedPlant.gbifKey },
+        code,
+        ctrl.signal
+      )
+        .then((res) => {
+          if (ctrl.signal.aborted) return;
+          const pts: Array<[number, number]> = [];
+          for (const o of res.points) {
+            const pt = projection([o.lon, o.lat]);
+            if (pt) pts.push([pt[0], pt[1]]);
+          }
+          setExpandedState((prev) => {
+            const base =
+              prev.plantId === plantId
+                ? prev
+                : { plantId, countries: {}, loading: [] };
+            return {
+              ...base,
+              countries: {
+                ...base.countries,
+                [code]: {
+                  countryCode: code,
+                  countryName: cluster.countryName,
+                  totalCount: Math.max(cluster.count, res.totalCount),
+                  rawFetched: res.rawFetched,
+                  points: pts,
+                },
+              },
+            };
+          });
+        })
+        .catch(() => {
+          // non-fatal network error
+        })
+        .finally(() => {
+          if (countryExpandAbortsRef.current.get(code) === ctrl) {
+            countryExpandAbortsRef.current.delete(code);
+          }
+          setExpandedState((prev) => {
+            if (prev.plantId !== plantId || !prev.loading.includes(code)) return prev;
+            return {
+              ...prev,
+              loading: prev.loading.filter((c) => c !== code),
+            };
+          });
+        });
+    },
+    [expandedCountries, loadingCountryCodes, projection, selectedPlant]
+  );
+
+  const handleCollapseAllCountries = useCallback(() => {
+    for (const ctrl of countryExpandAbortsRef.current.values()) ctrl.abort();
+    countryExpandAbortsRef.current.clear();
+    setExpandedState({ plantId: activePlantId, countries: {}, loading: [] });
+  }, [activePlantId]);
 
   // Pre-project pinned location once per pin
   const projectedPin = useMemo<[number, number] | null>(() => {
@@ -660,30 +843,43 @@ export function WorldClimateMap({
     ctx.lineWidth = 1.2 * invScale;
     ctx.stroke(spherePath);
 
-    // 6b. Real wild GBIF / iNaturalist occurrence dots (pre-projected with subtle halo)
-    if (showWildDots && projectedWildDots.length > 0) {
+    // 6b. Wild & naturalized GBIF sighting dots (expanded countries, or fallback sample for legacy saved plants)
+    if (showWildDots) {
       const zoomBoost = Math.min(1.45, 0.92 + Math.log2(Math.max(1, t.k)) * 0.22);
       const coreR = 2.6 * zoomBoost * invScale;
       const haloR = 5.0 * zoomBoost * invScale;
 
-      ctx.fillStyle = 'rgba(192, 86, 33, 0.22)';
-      for (let i = 0; i < projectedWildDots.length; i++) {
-        const [wx, wy] = projectedWildDots[i];
-        ctx.beginPath();
-        ctx.arc(wx, wy, haloR, 0, Math.PI * 2);
-        ctx.fill();
-      }
+      const dotGroups: Array<Array<[number, number]>> = hasCountryClusters
+        ? Object.values(expandedCountries).map((entry) => entry.points)
+        : projectedWildDots.length > 0
+          ? [projectedWildDots]
+          : [];
 
-      ctx.fillStyle = 'rgba(192, 86, 33, 0.92)';
-      ctx.strokeStyle = 'rgba(252, 250, 245, 0.95)';
-      ctx.lineWidth = 0.9 * invScale;
+      if (dotGroups.length > 0) {
+        ctx.fillStyle = 'rgba(192, 86, 33, 0.20)';
+        for (let g = 0; g < dotGroups.length; g++) {
+          const pts = dotGroups[g];
+          for (let i = 0; i < pts.length; i++) {
+            const [wx, wy] = pts[i];
+            ctx.beginPath();
+            ctx.arc(wx, wy, haloR, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
 
-      for (let i = 0; i < projectedWildDots.length; i++) {
-        const [wx, wy] = projectedWildDots[i];
-        ctx.beginPath();
-        ctx.arc(wx, wy, coreR, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
+        ctx.fillStyle = 'rgba(192, 86, 33, 0.92)';
+        ctx.strokeStyle = 'rgba(252, 250, 245, 0.94)';
+        ctx.lineWidth = 0.85 * invScale;
+        for (let g = 0; g < dotGroups.length; g++) {
+          const pts = dotGroups[g];
+          for (let i = 0; i < pts.length; i++) {
+            const [wx, wy] = pts[i];
+            ctx.beginPath();
+            ctx.arc(wx, wy, coreR, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+          }
+        }
       }
     }
 
@@ -770,6 +966,89 @@ export function WorldClimateMap({
       ctx.restore();
     }
 
+    // 6d. Expandable GBIF country sighting cluster pins (screen-space badges, largest drawn on top)
+    if (showWildDots && hasCountryClusters) {
+      ctx.save();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'center';
+
+      const drawCapsule = (cx: number, cy: number, halfW: number, r: number) => {
+        const inner = Math.max(0, halfW - r);
+        ctx.beginPath();
+        if (inner <= 0.5) {
+          ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        } else {
+          ctx.arc(cx - inner, cy, r, Math.PI * 0.5, Math.PI * 1.5);
+          ctx.arc(cx + inner, cy, r, -Math.PI * 0.5, Math.PI * 0.5);
+          ctx.closePath();
+        }
+      };
+
+      const hoveredCode = hoverCluster?.cluster.countryCode ?? null;
+
+      // Draw smallest-count countries first so major distribution countries sit cleanly on top
+      for (let i = projectedCountryClusters.length - 1; i >= 0; i--) {
+        const c = projectedCountryClusters[i];
+        const sx = t.x + t.k * (offsetX + c.mx * baseScale);
+        const sy = t.y + t.k * (offsetY + c.my * baseScale);
+        if (sx < -44 || sx > width + 44 || sy < -30 || sy > height + 30) continue;
+
+        const isExpanded = Boolean(expandedCountries[c.countryCode]);
+        const isLoading = loadingCountryCodes.has(c.countryCode);
+        const isHovered = hoveredCode === c.countryCode;
+
+        if (isExpanded) {
+          // Subtle compact collapse pill at centroid so expanded sightings stay unobstructed
+          ctx.font = '700 9.5px "JetBrains Mono", monospace';
+          const pillLabel = `${c.countryCode} −`;
+          const r = isHovered ? 9.5 : 8.5;
+          const halfW = Math.max(r, ctx.measureText(pillLabel).width / 2 + 6);
+
+          drawCapsule(sx, sy, halfW, r);
+          ctx.fillStyle = isHovered ? 'rgba(192, 86, 33, 0.95)' : 'rgba(252, 250, 245, 0.88)';
+          ctx.fill();
+          ctx.lineWidth = 1.4;
+          ctx.strokeStyle = isHovered ? '#fcfaf5' : 'rgba(192, 86, 33, 0.85)';
+          ctx.stroke();
+
+          ctx.fillStyle = isHovered ? '#fcfaf5' : '#9c3f14';
+          ctx.fillText(pillLabel, sx, sy + 0.5);
+          continue;
+        }
+
+        const label = isLoading ? '…' : c.label;
+        const baseR =
+          c.count >= 10_000 ? 12.5 : c.count >= 1_000 ? 11.5 : c.count >= 100 ? 10.5 : 9.5;
+        const r = isHovered ? baseR + 1.5 : baseR;
+        ctx.font = '700 10px "JetBrains Mono", monospace';
+        const textW = ctx.measureText(label).width;
+        const halfW = Math.max(r, textW / 2 + 6.5);
+
+        // Soft outer halo
+        drawCapsule(sx, sy, halfW + 3.5, r + 3.5);
+        ctx.fillStyle = isHovered ? 'rgba(192, 86, 33, 0.34)' : 'rgba(192, 86, 33, 0.20)';
+        ctx.fill();
+
+        // Main terracotta cluster badge
+        drawCapsule(sx, sy, halfW, r);
+        ctx.fillStyle = isLoading
+          ? '#8c3b15'
+          : isHovered
+            ? '#a34416'
+            : 'rgba(192, 86, 33, 0.94)';
+        ctx.fill();
+        ctx.lineWidth = isHovered ? 2 : 1.5;
+        ctx.strokeStyle = '#fcfaf5';
+        ctx.stroke();
+
+        ctx.fillStyle = '#fcfaf5';
+        ctx.fillText(label, sx, sy + 0.5);
+      }
+
+      ctx.restore();
+    }
+
     // 7. Pinned botanical location marker (constant screen size)
     if (projectedPin) {
       const [mx, my] = projectedPin;
@@ -790,9 +1069,14 @@ export function WorldClimateMap({
     ctx.restore();
   }, [
     bordersPath,
+    expandedCountries,
     graticulePath,
+    hasCountryClusters,
+    hoverCluster,
     landPath,
+    loadingCountryCodes,
     projectedCities,
+    projectedCountryClusters,
     projectedPin,
     projectedWildDots,
     showBorders,
@@ -908,6 +1192,7 @@ export function WorldClimateMap({
         isDraggingRef.current = true;
         canvas.classList.add('is-dragging');
         setHoverInfo(null);
+        setHoverClusterState(null);
       })
       .on('zoom', (event) => {
         transformRef.current = event.transform;
@@ -985,9 +1270,60 @@ export function WorldClimateMap({
     [projection]
   );
 
+  // Hit-test screen-space country sighting cluster pins (largest-count pins checked first to match draw z-order)
+  const hitTestCountryCluster = useCallback(
+    (clientX: number, clientY: number): ProjectedCountryCluster | null => {
+      if (!showWildDots || !hasCountryClusters) return null;
+      const canvas = canvasRef.current;
+      if (!canvas) return null;
+
+      const rect = canvas.getBoundingClientRect();
+      const px = clientX - rect.left;
+      const py = clientY - rect.top;
+      const t = transformRef.current;
+      const { baseScale, offsetX, offsetY } = viewportRef.current;
+
+      for (let i = 0; i < projectedCountryClusters.length; i++) {
+        const c = projectedCountryClusters[i];
+        const sx = t.x + t.k * (offsetX + c.mx * baseScale);
+        const sy = t.y + t.k * (offsetY + c.my * baseScale);
+        const isExpanded = Boolean(expandedCountries[c.countryCode]);
+        const halfH = isExpanded ? 11 : 14;
+        const halfW = isExpanded ? 22 : Math.max(15, c.label.length * 4 + 10);
+        if (Math.abs(px - sx) <= halfW && Math.abs(py - sy) <= halfH) {
+          return c;
+        }
+      }
+      return null;
+    },
+    [expandedCountries, hasCountryClusters, projectedCountryClusters, showWildDots]
+  );
+
   const handleMouseMove = useCallback(
     (e: React.MouseEvent<HTMLCanvasElement>) => {
       if (isDraggingRef.current) return;
+
+      const rect = e.currentTarget.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+
+      const hitCluster = hitTestCountryCluster(e.clientX, e.clientY);
+      if (hitCluster) {
+        setHoverCluster({
+          cluster: hitCluster,
+          x,
+          y,
+          preferLeft: x > rect.width - 270,
+          preferTop: y > rect.height - 140,
+        });
+        setHoverInfo(null);
+        onHoverZoneChange?.(null);
+        return;
+      }
+      if (hoverCluster) {
+        setHoverCluster(null);
+      }
+
       const geo = screenToGeo(e.clientX, e.clientY);
       if (!geo) {
         setHoverInfo(null);
@@ -1002,9 +1338,6 @@ export function WorldClimateMap({
         return;
       }
 
-      const rect = e.currentTarget.getBoundingClientRect();
-      const x = e.clientX - rect.left;
-      const y = e.clientY - rect.top;
       const plantVerdict =
         hasSuitabilityModel && selectedPlant
           ? evaluatePlantAtLocation(selectedPlant, pt).verdict
@@ -1035,15 +1368,19 @@ export function WorldClimateMap({
       activeLocationFilter,
       dataset,
       hasSuitabilityModel,
+      hitTestCountryCluster,
+      hoverCluster,
       layerMode,
       onHoverZoneChange,
       screenToGeo,
       selectedPlant,
+      setHoverCluster,
     ]
   );
 
   const handleMouseLeave = useCallback(() => {
     setHoverInfo(null);
+    setHoverClusterState(null);
     onHoverZoneChange?.(null);
   }, [onHoverZoneChange]);
 
@@ -1058,6 +1395,13 @@ export function WorldClimateMap({
         const dy = e.clientY - dragStartRef.current.y;
         if (dx * dx + dy * dy > 25) return;
       }
+
+      const hitCluster = hitTestCountryCluster(e.clientX, e.clientY);
+      if (hitCluster) {
+        handleToggleCountryCluster(hitCluster);
+        return;
+      }
+
       const geo = screenToGeo(e.clientX, e.clientY);
       if (!geo) return;
       const [lon, lat] = geo;
@@ -1069,7 +1413,7 @@ export function WorldClimateMap({
         onSelectLocation(point);
       }
     },
-    [dataset, onSelectLocation, screenToGeo]
+    [dataset, handleToggleCountryCluster, hitTestCountryCluster, onSelectLocation, screenToGeo]
   );
 
   const handleZoomBy = (factor: number) => {
@@ -1095,12 +1439,26 @@ export function WorldClimateMap({
     };
   }, [hoverInfo]);
 
+  const clusterTooltipStyle = useMemo(() => {
+    if (!hoverCluster) return undefined;
+    return {
+      left: `${hoverCluster.preferLeft ? hoverCluster.x - 16 : hoverCluster.x + 16}px`,
+      top: `${hoverCluster.preferTop ? hoverCluster.y - 16 : hoverCluster.y + 16}px`,
+      transform: `translate(${hoverCluster.preferLeft ? '-100%' : '0'}, ${hoverCluster.preferTop ? '-100%' : '0'})`,
+    };
+  }, [hoverCluster]);
+
+  const expandedList = Object.values(expandedCountries);
+  const hasAnySightings =
+    hasCountryClusters ||
+    Boolean(selectedPlant?.wildObservations && selectedPlant.wildObservations.length > 0);
+
   return (
     <div ref={containerRef} className="map-stage" id="world-climate-map-stage">
       <canvas
         ref={canvasRef}
         id="world-climate-canvas"
-        className={`map-canvas ${hoverInfo ? 'is-land' : ''}`}
+        className={`map-canvas ${hoverInfo || hoverCluster ? 'is-land' : ''}`}
         onMouseMove={handleMouseMove}
         onMouseLeave={handleMouseLeave}
         onMouseDown={handleMouseDown}
@@ -1134,7 +1492,7 @@ export function WorldClimateMap({
               </span>
             </div>
           )}
-          {selectedPlant.wildObservations && selectedPlant.wildObservations.length > 0 && (
+          {hasAnySightings && (
             <button
               type="button"
               id="toggle-wild-sightings-btn"
@@ -1142,15 +1500,59 @@ export function WorldClimateMap({
               onClick={() => setShowWildDots((v) => !v)}
               aria-pressed={showWildDots}
               title={
-                showWildDots
-                  ? 'Hide wild GBIF / iNaturalist observations on map'
-                  : 'Show wild GBIF / iNaturalist observations on map'
+                hasCountryClusters
+                  ? showWildDots
+                    ? 'Hide wild & naturalized GBIF sightings (click any country pin on the map to expand)'
+                    : 'Show wild & naturalized GBIF country clusters on map'
+                  : showWildDots
+                    ? 'Hide wild & naturalized GBIF sightings on map'
+                    : 'Show wild & naturalized GBIF sightings on map'
               }
             >
               <span className="suitability-dot suitability-dot--wild" />
               {showWildDots ? <Eye size={11} /> : <EyeOff size={11} />}
-              <span>Wild sightings ({selectedPlant.wildObservations.length})</span>
+              <span>
+                {hasCountryClusters
+                  ? `Wild & naturalized · ${projectedCountryClusters.length} ${
+                      projectedCountryClusters.length === 1 ? 'country' : 'countries'
+                    }`
+                  : `Wild & naturalized (${selectedPlant.wildObservations?.length ?? 0})`}
+              </span>
             </button>
+          )}
+          {showWildDots && expandedList.length > 0 && (
+            <div className="expanded-country-chips">
+              {expandedList.map((entry) => (
+                <button
+                  key={entry.countryCode}
+                  type="button"
+                  className="suitability-clear-btn is-active"
+                  onClick={() => {
+                    const cluster = projectedCountryClusters.find(
+                      (c) => c.countryCode === entry.countryCode
+                    );
+                    if (cluster) handleToggleCountryCluster(cluster);
+                  }}
+                  title={`Showing ${entry.points.length} distinct locations (${entry.rawFetched.toLocaleString()} fetched of ${entry.totalCount.toLocaleString()} GBIF sightings in ${entry.countryName}). Click to collapse.`}
+                >
+                  <span>
+                    {entry.countryName} ({entry.points.length}/
+                    {formatCompactSightingCount(entry.totalCount)})
+                  </span>
+                  <X size={11} />
+                </button>
+              ))}
+              {expandedList.length > 1 && (
+                <button
+                  type="button"
+                  className="suitability-clear-btn"
+                  onClick={handleCollapseAllCountries}
+                  title="Collapse all expanded country pins"
+                >
+                  <span>Collapse all</span>
+                </button>
+              )}
+            </div>
           )}
           <button
             type="button"
@@ -1209,8 +1611,32 @@ export function WorldClimateMap({
         </div>
       )}
 
+      {/* Country Sighting Cluster Hover Tooltip */}
+      {hoverCluster && clusterTooltipStyle && (
+        <div className="map-tooltip" style={clusterTooltipStyle} role="status" aria-live="polite">
+          <div className="map-tooltip__header">
+            <span className="suitability-dot suitability-dot--wild" />
+            <span className="map-tooltip__code">{hoverCluster.cluster.countryName}</span>
+            <span className="map-tooltip__name">({hoverCluster.cluster.countryCode})</span>
+          </div>
+          <div className="map-tooltip__meta">
+            <span>
+              <strong>{hoverCluster.cluster.count.toLocaleString()}</strong> wild &amp; naturalized
+              sightings (GBIF)
+            </span>
+          </div>
+          <div className="map-tooltip__hint">
+            {loadingCountryCodes.has(hoverCluster.cluster.countryCode)
+              ? 'Loading sightings in this country…'
+              : expandedCountries[hoverCluster.cluster.countryCode]
+                ? `Showing ${expandedCountries[hoverCluster.cluster.countryCode].points.length} locations · Click to collapse`
+                : 'Click pin to expand sightings in this country'}
+          </div>
+        </div>
+      )}
+
       {/* Featherlight Cursor Tooltip */}
-      {hoverInfo && tooltipStyle && (
+      {!hoverCluster && hoverInfo && tooltipStyle && (
         <div className="map-tooltip" style={tooltipStyle} role="status" aria-live="polite">
           {selectedPlant && hoverInfo.plantVerdict && (
             <div className={`map-tooltip__verdict map-tooltip__verdict--${hoverInfo.plantVerdict}`}>

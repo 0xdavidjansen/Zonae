@@ -1,9 +1,16 @@
 import { KOPPEN_BY_ID } from '../data/koppenZones';
 import { USDA_BY_ID } from '../data/usdaZones';
 import { REFERENCE_CITIES } from '../data/referenceCities';
-import { GRID_H, GRID_W, getClimateAt, type ClimateAtlasDataset } from './climateGridService';
+import {
+  GRID_H,
+  GRID_W,
+  getClimateAt,
+  getCountryAnchor,
+  type ClimateAtlasDataset,
+} from './climateGridService';
 import type { ClimateLayerMode, KoppenCode, UsdaZoneCode } from '../types/climate';
 import type {
+  CountrySightingCluster,
   EncyclopediaGroup,
   FrostTolerance,
   OriginRegion,
@@ -168,7 +175,21 @@ interface InferredClimateEnvelope {
   dedupedPoints: WildObservationPoint[];
   centerLat: number;
   centerLon: number;
+  countrySightings?: CountrySightingCluster[];
+  totalWildSightings?: number;
+  stratified?: boolean;
 }
+
+export interface CountrySightingsExpansion {
+  countryCode: string;
+  points: WildObservationPoint[];
+  rawFetched: number;
+  totalCount: number;
+}
+
+/** Excludes botanical-garden (LIVING_SPECIMEN) & fossil (FOSSIL_SPECIMEN) records server-side in GBIF */
+const WILD_BASIS_OF_RECORD_QUERY =
+  'basisOfRecord=HUMAN_OBSERVATION&basisOfRecord=PRESERVED_SPECIMEN&basisOfRecord=OBSERVATION&basisOfRecord=MACHINE_OBSERVATION&basisOfRecord=MATERIAL_SAMPLE&basisOfRecord=OCCURRENCE';
 
 /** Compact persisted envelope (without raw coordinate dots) for instant repeat filtering */
 interface CompactPersistedEnvelope {
@@ -224,6 +245,11 @@ const gbifSpeciesMetaCache = new Map<number, GlobalPlantSearchResult | null>();
 const hydratedPlantCache = new Map<string, PlantProfile>();
 const envelopeCache = new Map<string, InferredClimateEnvelope>();
 const compactEnvelopeCache = new Map<string, CompactPersistedEnvelope>();
+const countrySightingsCache = new Map<
+  string,
+  { totalCount: number; clusters: CountrySightingCluster[] }
+>();
+const countryExpandedSightingsCache = new Map<string, CountrySightingsExpansion>();
 
 const GBIF_BACKBONE_KEY = 'd7dddbf4-2cf0-4f39-9b2a-bb099caae36c';
 const gbifChildCountsCache = new Map<string, { counts: Map<string, number>; ts: number }>();
@@ -239,6 +265,11 @@ const inFlightTaxonomyChildren = new Map<
 const inFlightResolvedTaxon = new Map<string, InFlightEntry<BotanicalTaxonNode | null>>();
 const inFlightCircleSpecies = new Map<string, InFlightEntry<CircleSpeciesBucket>>();
 const inFlightEnvelope = new Map<string, InFlightEntry<InferredClimateEnvelope>>();
+const inFlightCountrySightings = new Map<
+  string,
+  InFlightEntry<{ totalCount: number; clusters: CountrySightingCluster[] }>
+>();
+const inFlightCountryExpansion = new Map<string, InFlightEntry<CountrySightingsExpansion>>();
 const inFlightHydratePlant = new Map<string, InFlightEntry<PlantProfile>>();
 
 let inatRateLimitedUntil = 0;
@@ -1016,66 +1047,344 @@ function findSampleCirclesForZone(
   return [];
 }
 
+function buildGbifOccurrenceBase(item: { scientificName: string; gbifKey?: number }): string {
+  const taxonQuery = item.gbifKey
+    ? `taxonKey=${item.gbifKey}`
+    : `scientificName=${encodeURIComponent(item.scientificName)}&kingdomKey=6`;
+  return `https://api.gbif.org/v1/occurrence/search?${taxonQuery}&hasCoordinate=true&hasGeospatialIssue=false&occurrenceStatus=PRESENT&${WILD_BASIS_OF_RECORD_QUERY}`;
+}
+
+/**
+ * Fetches exact total wild & naturalized GBIF sighting counts per country (100% of GBIF records)
+ * in a single lightweight facet request and anchors each country to its mainland centroid.
+ */
+async function fetchGbifCountrySightings(
+  item: { scientificName: string; gbifKey?: number },
+  dataset: ClimateAtlasDataset,
+  signal?: AbortSignal
+): Promise<{ totalCount: number; clusters: CountrySightingCluster[] }> {
+  const cacheKey = item.gbifKey ? `k:${item.gbifKey}` : `n:${item.scientificName.toLowerCase()}`;
+  const cached = countrySightingsCache.get(cacheKey);
+  if (cached) return cached;
+
+  return shareInFlight(
+    inFlightCountrySightings,
+    cacheKey,
+    async (sharedSignal) => {
+      try {
+        const url = `${buildGbifOccurrenceBase(item)}&facet=country&facetLimit=250&limit=0`;
+        const res = await fetchWithBackoff(url, {
+          signal: sharedSignal,
+          source: 'gbif',
+          retries: 1,
+        });
+        if (!res.ok) return { totalCount: 0, clusters: [] };
+
+        const json = (await res.json()) as {
+          count?: number;
+          facets?: Array<{ field?: string; counts?: Array<{ name?: string; count?: number }> }>;
+        };
+        const rawCounts = json.facets?.[0]?.counts ?? [];
+        const clusters: CountrySightingCluster[] = [];
+        let facetSum = 0;
+
+        for (const entry of rawCounts) {
+          const code = entry.name?.trim().toUpperCase();
+          const count = entry.count ?? 0;
+          if (!code || count <= 0) continue;
+          facetSum += count;
+          const anchor = getCountryAnchor(dataset, code);
+          if (!anchor) continue;
+          clusters.push({
+            countryCode: code,
+            countryName: anchor.name,
+            count,
+            lat: anchor.lat,
+            lon: anchor.lon,
+          });
+        }
+
+        clusters.sort((a, b) => b.count - a.count);
+        const result = {
+          totalCount: Math.max(json.count ?? 0, facetSum),
+          clusters,
+        };
+        if (!sharedSignal.aborted && clusters.length > 0) {
+          countrySightingsCache.set(cacheKey, result);
+        }
+        return result;
+      } catch {
+        return { totalCount: 0, clusters: [] };
+      }
+    },
+    signal
+  );
+}
+
+/**
+ * Picks up to `maxCountries` geographically spread countries that were underrepresented
+ * in the initial unstratified GBIF sample so dense reporting hubs (e.g. Waarneming.nl)
+ * never skew a species' modeled global climate range.
+ */
+export function selectStratifiedSupplementCountries(
+  clusters: CountrySightingCluster[],
+  sampledCounts: Map<string, number>,
+  maxCountries = 6
+): CountrySightingCluster[] {
+  const candidates = clusters.filter(
+    (c) => c.count >= 3 && (sampledCounts.get(c.countryCode) ?? 0) < 6
+  );
+  if (candidates.length === 0) return [];
+
+  // Seed occupied anchors with countries already well-represented in the initial sample
+  const occupied: Array<{ lat: number; lon: number }> = clusters
+    .filter((c) => (sampledCounts.get(c.countryCode) ?? 0) >= 6)
+    .map((c) => ({ lat: c.lat, lon: c.lon }));
+
+  const isTooClose = (a: { lat: number; lon: number }, b: { lat: number; lon: number }): boolean => {
+    const midLatRad = (((a.lat + b.lat) / 2) * Math.PI) / 180;
+    const dLat = a.lat - b.lat;
+    const dLon = (a.lon - b.lon) * Math.cos(midLatRad);
+    return dLat * dLat + dLon * dLon < 6 * 6; // ~660 km separation in pass 1
+  };
+
+  const picked: CountrySightingCluster[] = [];
+  // Pass 1: maximize geographic breadth across climates (~660 km separation from hubs & picks)
+  for (const cand of candidates) {
+    if (picked.length >= maxCountries) break;
+    if (occupied.some((p) => isTooClose(p, cand))) continue;
+    picked.push(cand);
+    occupied.push({ lat: cand.lat, lon: cand.lon });
+  }
+  // Pass 2: fill any remaining slots by highest count
+  if (picked.length < maxCountries) {
+    const pickedCodes = new Set(picked.map((p) => p.countryCode));
+    for (const cand of candidates) {
+      if (picked.length >= maxCountries) break;
+      if (!pickedCodes.has(cand.countryCode)) {
+        picked.push(cand);
+        pickedCodes.add(cand.countryCode);
+      }
+    }
+  }
+  return picked;
+}
+
+/**
+ * On-demand expansion of a single country cluster pin into up to 600 wild & naturalized GBIF
+ * sightings inside that country (deduplicated onto ~0.04° / ~4 km cells for crisp 60fps rendering).
+ */
+export async function fetchCountryWildSightings(
+  plant: { scientificName: string; gbifKey?: number },
+  countryCode: string,
+  signal?: AbortSignal
+): Promise<CountrySightingsExpansion> {
+  const code = countryCode.trim().toUpperCase();
+  const cacheKey = `${plant.gbifKey ?? plant.scientificName.toLowerCase()}:${code}`;
+  const cached = countryExpandedSightingsCache.get(cacheKey);
+  if (cached) return cached;
+
+  return shareInFlight(
+    inFlightCountryExpansion,
+    cacheKey,
+    async (sharedSignal) => {
+      const base = `${buildGbifOccurrenceBase(plant)}&country=${encodeURIComponent(code)}`;
+      const page1Res = await fetchWithBackoff(`${base}&limit=300&offset=0`, {
+        signal: sharedSignal,
+        source: 'gbif',
+        retries: 1,
+      });
+
+      const rawRows: Array<{
+        decimalLatitude?: number;
+        decimalLongitude?: number;
+        basisOfRecord?: string;
+      }> = [];
+      let totalCount = 0;
+
+      if (page1Res.ok) {
+        const json1 = (await page1Res.json()) as {
+          count?: number;
+          results?: Array<{
+            decimalLatitude?: number;
+            decimalLongitude?: number;
+            basisOfRecord?: string;
+          }>;
+        };
+        totalCount = json1.count ?? 0;
+        rawRows.push(...(json1.results ?? []));
+      }
+
+      // Fetch a second 300-row page for dense countries so regional spread is well represented
+      if (totalCount > 300 && !sharedSignal.aborted) {
+        try {
+          const page2Res = await fetchWithBackoff(`${base}&limit=300&offset=300`, {
+            signal: sharedSignal,
+            source: 'gbif',
+            retries: 1,
+          });
+          if (page2Res.ok) {
+            const json2 = (await page2Res.json()) as {
+              results?: Array<{
+                decimalLatitude?: number;
+                decimalLongitude?: number;
+                basisOfRecord?: string;
+              }>;
+            };
+            rawRows.push(...(json2.results ?? []));
+          }
+        } catch {
+          // keep page 1 rows
+        }
+      }
+
+      const cellSeen = new Set<string>();
+      const points: WildObservationPoint[] = [];
+      for (const r of rawRows) {
+        if (r.basisOfRecord === 'LIVING_SPECIMEN' || r.basisOfRecord === 'FOSSIL_SPECIMEN') {
+          continue;
+        }
+        if (typeof r.decimalLatitude !== 'number' || typeof r.decimalLongitude !== 'number') {
+          continue;
+        }
+        // Deduplicate to ~0.04° (~4 km) so dense areas stay crisp without overplotting
+        const cellKey = `${Math.round(r.decimalLatitude * 25)},${Math.round(r.decimalLongitude * 25)}`;
+        if (cellSeen.has(cellKey)) continue;
+        cellSeen.add(cellKey);
+        points.push({ lat: r.decimalLatitude, lon: r.decimalLongitude });
+      }
+
+      const expansion: CountrySightingsExpansion = {
+        countryCode: code,
+        points,
+        rawFetched: rawRows.length,
+        totalCount: Math.max(totalCount, rawRows.length),
+      };
+      if (!sharedSignal.aborted && points.length > 0) {
+        countryExpandedSightingsCache.set(cacheKey, expansion);
+      }
+      return expansion;
+    },
+    signal
+  );
+}
+
 /**
  * Fetches wild georeferenced coordinates (GBIF + iNaturalist fallback) and computes the
- * exact empirical USDA & Köppen climate envelope (6th–94th percentile).
- * Uses both in-memory full cache and persistent localStorage compact cache so filtering
- * is fast on first load and instantaneous on repeat queries.
+ * exact empirical USDA & Köppen climate envelope (8th–92nd percentile).
+ * When `stratifyCountries` is enabled (used for plant monographs), also fetches the full
+ * GBIF country facet and supplements underrepresented countries to prevent regional reporting bias.
  */
 async function getOrInferClimateEnvelope(
   item: { scientificName: string; inatId?: number; gbifKey?: number },
   dataset: ClimateAtlasDataset,
   signal?: AbortSignal,
-  options?: { needCoordinates?: boolean }
+  options?: { needCoordinates?: boolean; stratifyCountries?: boolean }
 ): Promise<InferredClimateEnvelope> {
   const cacheKey = item.scientificName.toLowerCase();
+  const needStratify = options?.stratifyCountries ?? false;
   const cachedFull = envelopeCache.get(cacheKey);
-  if (cachedFull) return cachedFull;
+  if (cachedFull && (!needStratify || cachedFull.stratified)) return cachedFull;
 
-  if (!options?.needCoordinates) {
+  if (!options?.needCoordinates && !needStratify) {
     const cachedCompact = compactEnvelopeCache.get(cacheKey);
     if (cachedCompact) return toFullEnvelope(cachedCompact);
   }
 
   return shareInFlight(
     inFlightEnvelope,
-    cacheKey,
+    `${cacheKey}:${needStratify ? 'strat' : 'base'}`,
     async (sharedSignal) => {
       const rawPoints: WildObservationPoint[] = [];
+      const sampledCountryCounts = new Map<string, number>();
       const gbifLimit = 120;
+      const gbifBase = buildGbifOccurrenceBase(item);
 
-      // 1. Primary: GBIF occurrence search (consistent sample for both filtering & monograph; excludes greenhouse/fossil records)
-      try {
-        const gbifUrl = item.gbifKey
-          ? `https://api.gbif.org/v1/occurrence/search?taxonKey=${item.gbifKey}&hasCoordinate=true&hasGeospatialIssue=false&occurrenceStatus=PRESENT&limit=${gbifLimit}`
-          : `https://api.gbif.org/v1/occurrence/search?scientificName=${encodeURIComponent(
-              item.scientificName
-            )}&kingdomKey=6&hasCoordinate=true&hasGeospatialIssue=false&occurrenceStatus=PRESENT&limit=${gbifLimit}`;
+      // 1. Primary: GBIF occurrence search (+ parallel full country facet when hydrating a monograph)
+      const countryFacetPromise = needStratify
+        ? fetchGbifCountrySightings(item, dataset, sharedSignal)
+        : Promise.resolve<{ totalCount: number; clusters: CountrySightingCluster[] } | null>(null);
 
-        const occRes = await fetchWithBackoff(gbifUrl, {
-          signal: sharedSignal,
-          source: 'gbif',
-          retries: 1,
-        });
-        if (occRes.ok) {
-          const occJson = (await occRes.json()) as {
-            results?: Array<{
-              decimalLatitude?: number;
-              decimalLongitude?: number;
-              basisOfRecord?: string;
-            }>;
-          };
-          for (const r of occJson.results ?? []) {
-            if (r.basisOfRecord === 'LIVING_SPECIMEN' || r.basisOfRecord === 'FOSSIL_SPECIMEN') {
-              continue;
-            }
-            if (typeof r.decimalLatitude === 'number' && typeof r.decimalLongitude === 'number') {
-              rawPoints.push({ lat: r.decimalLatitude, lon: r.decimalLongitude });
+      const initialFetchPromise = (async () => {
+        try {
+          const occRes = await fetchWithBackoff(`${gbifBase}&limit=${gbifLimit}`, {
+            signal: sharedSignal,
+            source: 'gbif',
+            retries: 1,
+          });
+          if (occRes.ok) {
+            const occJson = (await occRes.json()) as {
+              results?: Array<{
+                decimalLatitude?: number;
+                decimalLongitude?: number;
+                basisOfRecord?: string;
+                countryCode?: string;
+              }>;
+            };
+            for (const r of occJson.results ?? []) {
+              if (r.basisOfRecord === 'LIVING_SPECIMEN' || r.basisOfRecord === 'FOSSIL_SPECIMEN') {
+                continue;
+              }
+              if (typeof r.decimalLatitude === 'number' && typeof r.decimalLongitude === 'number') {
+                rawPoints.push({ lat: r.decimalLatitude, lon: r.decimalLongitude });
+                if (r.countryCode) {
+                  const cc = r.countryCode.toUpperCase();
+                  sampledCountryCounts.set(cc, (sampledCountryCounts.get(cc) ?? 0) + 1);
+                }
+              }
             }
           }
+        } catch {
+          // Fallback below
         }
-      } catch {
-        // Fallback below
+      })();
+
+      const [countryFacet] = await Promise.all([countryFacetPromise, initialFetchPromise]);
+
+      // 1b. Geographically stratified multi-country supplement so high-density reporting hubs
+      //     (e.g. Waarneming.nl in NL or Artportalen in SE) don't skew the climate envelope
+      if (needStratify && countryFacet && countryFacet.clusters.length > 1 && !sharedSignal.aborted) {
+        const supplementCountries = selectStratifiedSupplementCountries(
+          countryFacet.clusters,
+          sampledCountryCounts,
+          6
+        );
+        if (supplementCountries.length > 0) {
+          await Promise.all(
+            supplementCountries.map(async (cluster) => {
+              try {
+                const res = await fetchWithBackoff(
+                  `${gbifBase}&country=${encodeURIComponent(cluster.countryCode)}&limit=25`,
+                  { signal: sharedSignal, source: 'gbif', retries: 0 }
+                );
+                if (!res.ok) return;
+                const json = (await res.json()) as {
+                  results?: Array<{
+                    decimalLatitude?: number;
+                    decimalLongitude?: number;
+                    basisOfRecord?: string;
+                  }>;
+                };
+                for (const r of json.results ?? []) {
+                  if (
+                    r.basisOfRecord === 'LIVING_SPECIMEN' ||
+                    r.basisOfRecord === 'FOSSIL_SPECIMEN'
+                  ) {
+                    continue;
+                  }
+                  if (
+                    typeof r.decimalLatitude === 'number' &&
+                    typeof r.decimalLongitude === 'number'
+                  ) {
+                    rawPoints.push({ lat: r.decimalLatitude, lon: r.decimalLongitude });
+                  }
+                }
+              } catch {
+                // non-fatal supplement
+              }
+            })
+          );
+        }
       }
 
       // 2. Only fall back to slower iNaturalist observations if GBIF had very few points (< 8)
@@ -1183,6 +1492,9 @@ async function getOrInferClimateEnvelope(
         dedupedPoints,
         centerLat,
         centerLon,
+        countrySightings: countryFacet?.clusters,
+        totalWildSightings: countryFacet?.totalCount,
+        stratified: needStratify,
       };
 
       if (!sharedSignal.aborted) {
@@ -1933,12 +2245,12 @@ export async function hydrateGlobalPlant(
       const order = gbifMatch?.order;
       const className = gbifMatch?.class;
 
-      // Step 2 & 3: Reuse cached (or freshly inferred) empirical climate envelope with coordinates for map dots
+      // Step 2 & 3: Compute geographically stratified climate envelope + full GBIF country sighting clusters
       const env = await getOrInferClimateEnvelope(
         { scientificName: item.scientificName, inatId: item.inatId, gbifKey },
         dataset,
         sharedSignal,
-        { needCoordinates: true }
+        { needCoordinates: true, stratifyCountries: true }
       );
 
       const {
@@ -1952,6 +2264,8 @@ export async function hydrateGlobalPlant(
         dedupedPoints,
         centerLat,
         centerLon,
+        countrySightings,
+        totalWildSightings,
       } = env;
 
       // Infer watering & moisture heuristic from dominant Köppen group
@@ -1966,19 +2280,25 @@ export async function hydrateGlobalPlant(
       const originRegion = inferOriginRegionFromCoords(centerLat, centerLon);
       const encyclopediaGroup = inferEncyclopediaGroup(family);
 
+      const wikiExtract = wikiSummary?.extract?.trim();
+      const summarySource: 'wikipedia' | 'generated' = wikiExtract ? 'wikipedia' : 'generated';
       const summary =
-        wikiSummary?.extract?.trim() ||
+        wikiExtract ||
         `${item.commonName} (${item.scientificName}) is a plant species${
           family ? ` in the family ${family}` : ''
         }${order ? ` (order ${order})` : ''}. Its global growing envelope on Zonae is modeled directly from ${
-          sampleCount > 0 ? `${sampleCount} unique wild climate grid sightings` : 'global taxonomic records'
+          sampleCount > 0 ? `${sampleCount} unique wild & naturalized climate grid sightings` : 'global taxonomic records'
         }.`;
 
       const highlights: string[] = [];
       if (family) highlights.push(`Family: ${family}`);
       if (order) highlights.push(order);
       if (item.conservationStatus) highlights.push(titleCase(item.conservationStatus));
-      if (sampleCount > 0) highlights.push(`${sampleCount} wild climate samples`);
+      if (countrySightings && countrySightings.length > 0) {
+        highlights.push(`${countrySightings.length} countries (GBIF)`);
+      } else if (sampleCount > 0) {
+        highlights.push(`${sampleCount} climate samples`);
+      }
 
       const profile: PlantProfile = {
         id: item.id,
@@ -2008,9 +2328,10 @@ export async function hydrateGlobalPlant(
         sunlight: ['full-sun', 'part-shade'],
         water,
         summary,
+        summarySource,
         cultivationTip:
           sampleCount > 0
-            ? `Climate envelope inferred from ${sampleCount} distinct 0.25° wild occurrences (USDA ${minUsdaCode}–${maxUsdaCode}${
+            ? `Climate envelope inferred from ${sampleCount} distinct 0.25° wild & naturalized occurrences (USDA ${minUsdaCode}–${maxUsdaCode}${
                 preferredKoppenCodes.length > 0 ? `, primary climates: ${preferredKoppenCodes.join(', ')}` : ''
               }). Match local soil pH and seasonal rainfall to its wild habitat.`
             : 'Few georeferenced wild coordinates are currently available in GBIF/iNaturalist for this rare species.',
@@ -2026,6 +2347,8 @@ export async function hydrateGlobalPlant(
         conservationStatus: item.conservationStatus,
         observationsCount: item.observationsCount,
         wildObservations: dedupedPoints,
+        countrySightings,
+        totalWildSightings,
         inferredFromObservations: sampleCount,
       };
 

@@ -6,6 +6,7 @@ import {
   STATS_H,
   STATS_W,
   getClimateAt,
+  getCountryAnchor,
   type ClimateAtlasDataset,
 } from './climateGridService';
 
@@ -91,3 +92,29 @@ describe('getClimateAt', () => {
     ).toBeNull();
   });
 });
+
+describe('getCountryAnchor', () => {
+  it('resolves ISO alpha-2 codes via topology countryAnchors and overseas territory fallbacks', () => {
+    const ds = createMockDataset();
+    ds.countryAnchors = {
+      '528': { name: 'Netherlands', lat: 52.28, lon: 5.63 },
+      '036': { name: 'Australia', lat: -25.7, lon: 134.5 },
+    };
+
+    const nl = getCountryAnchor(ds, 'nl');
+    expect(nl).not.toBeNull();
+    expect(nl!.lat).toBeCloseTo(52.28, 2);
+    expect(nl!.lon).toBeCloseTo(5.63, 2);
+
+    const au = getCountryAnchor(ds, 'AU');
+    expect(au).not.toBeNull();
+    expect(au!.lat).toBeCloseTo(-25.7, 1);
+
+    const re = getCountryAnchor(ds, 'RE');
+    expect(re).not.toBeNull();
+    expect(re!.lat).toBeCloseTo(-21.11, 2);
+
+    expect(getCountryAnchor(ds, 'ZZ')).toBeNull();
+  });
+});
+
