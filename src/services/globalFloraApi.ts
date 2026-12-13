@@ -16,6 +16,7 @@ import type {
   OriginRegion,
   PlantProfile,
   WildObservationPoint,
+  WildSightingDetail,
 } from '../types/plant';
 
 /**
@@ -250,6 +251,7 @@ const countrySightingsCache = new Map<
   { totalCount: number; clusters: CountrySightingCluster[] }
 >();
 const countryExpandedSightingsCache = new Map<string, CountrySightingsExpansion>();
+const occurrenceDetailCache = new Map<number, WildSightingDetail>();
 
 const GBIF_BACKBONE_KEY = 'd7dddbf4-2cf0-4f39-9b2a-bb099caae36c';
 const gbifChildCountsCache = new Map<string, { counts: Map<string, number>; ts: number }>();
@@ -270,6 +272,7 @@ const inFlightCountrySightings = new Map<
   InFlightEntry<{ totalCount: number; clusters: CountrySightingCluster[] }>
 >();
 const inFlightCountryExpansion = new Map<string, InFlightEntry<CountrySightingsExpansion>>();
+const inFlightOccurrenceDetail = new Map<string, InFlightEntry<WildSightingDetail | null>>();
 const inFlightHydratePlant = new Map<string, InFlightEntry<PlantProfile>>();
 
 let inatRateLimitedUntil = 0;
@@ -1196,6 +1199,7 @@ export async function fetchCountryWildSightings(
       });
 
       const rawRows: Array<{
+        key?: number;
         decimalLatitude?: number;
         decimalLongitude?: number;
         basisOfRecord?: string;
@@ -1206,6 +1210,7 @@ export async function fetchCountryWildSightings(
         const json1 = (await page1Res.json()) as {
           count?: number;
           results?: Array<{
+            key?: number;
             decimalLatitude?: number;
             decimalLongitude?: number;
             basisOfRecord?: string;
@@ -1226,6 +1231,7 @@ export async function fetchCountryWildSightings(
           if (page2Res.ok) {
             const json2 = (await page2Res.json()) as {
               results?: Array<{
+                key?: number;
                 decimalLatitude?: number;
                 decimalLongitude?: number;
                 basisOfRecord?: string;
@@ -1251,7 +1257,11 @@ export async function fetchCountryWildSightings(
         const cellKey = `${Math.round(r.decimalLatitude * 25)},${Math.round(r.decimalLongitude * 25)}`;
         if (cellSeen.has(cellKey)) continue;
         cellSeen.add(cellKey);
-        points.push({ lat: r.decimalLatitude, lon: r.decimalLongitude });
+        points.push({
+          lat: r.decimalLatitude,
+          lon: r.decimalLongitude,
+          gbifKey: typeof r.key === 'number' ? r.key : undefined,
+        });
       }
 
       const expansion: CountrySightingsExpansion = {
@@ -1264,6 +1274,113 @@ export async function fetchCountryWildSightings(
         countryExpandedSightingsCache.set(cacheKey, expansion);
       }
       return expansion;
+    },
+    signal
+  );
+}
+
+interface GbifOccurrenceRaw {
+  key?: number;
+  decimalLatitude?: number;
+  decimalLongitude?: number;
+  eventDate?: string;
+  year?: number;
+  month?: number;
+  basisOfRecord?: string;
+  country?: string;
+  stateProvince?: string;
+  locality?: string;
+  verbatimLocality?: string;
+  elevation?: number;
+  recordedBy?: string;
+  datasetName?: string;
+  institutionCode?: string;
+  establishmentMeans?: string;
+  degreeOfEstablishment?: string;
+  coordinateUncertaintyInMeters?: number;
+  references?: string;
+  media?: Array<{ type?: string; identifier?: string; format?: string }>;
+}
+
+export function parseGbifOccurrenceDetail(
+  raw: GbifOccurrenceRaw,
+  fallbackKey: number
+): WildSightingDetail | null {
+  const key = typeof raw.key === 'number' ? raw.key : fallbackKey;
+  if (typeof raw.decimalLatitude !== 'number' || typeof raw.decimalLongitude !== 'number') {
+    return null;
+  }
+
+  const imageMedia = raw.media?.find(
+    (m) =>
+      typeof m.identifier === 'string' &&
+      /^https?:\/\//i.test(m.identifier) &&
+      (!m.type || m.type === 'StillImage' || (m.format && m.format.startsWith('image/')))
+  );
+
+  const referenceUrl =
+    typeof raw.references === 'string' && /^https?:\/\//i.test(raw.references.trim())
+      ? raw.references.trim()
+      : undefined;
+
+  return {
+    gbifKey: key,
+    lat: raw.decimalLatitude,
+    lon: raw.decimalLongitude,
+    eventDate: raw.eventDate?.trim() || undefined,
+    year: typeof raw.year === 'number' ? raw.year : undefined,
+    month: typeof raw.month === 'number' ? raw.month : undefined,
+    basisOfRecord: raw.basisOfRecord?.trim() || undefined,
+    country: raw.country?.trim() || undefined,
+    stateProvince: raw.stateProvince?.trim() || undefined,
+    locality: raw.locality?.trim() || raw.verbatimLocality?.trim() || undefined,
+    elevation: typeof raw.elevation === 'number' ? raw.elevation : undefined,
+    recordedBy: raw.recordedBy?.trim() || undefined,
+    datasetName: raw.datasetName?.trim() || undefined,
+    institutionCode: raw.institutionCode?.trim() || undefined,
+    establishmentMeans: raw.establishmentMeans?.trim() || undefined,
+    degreeOfEstablishment: raw.degreeOfEstablishment?.trim() || undefined,
+    coordinateUncertaintyInMeters:
+      typeof raw.coordinateUncertaintyInMeters === 'number'
+        ? raw.coordinateUncertaintyInMeters
+        : undefined,
+    photoUrl: imageMedia?.identifier,
+    referenceUrl,
+    gbifUrl: `https://www.gbif.org/occurrence/${key}`,
+  };
+}
+
+/**
+ * Lazily fetches full metadata (date, locality, elevation, observer, dataset, field photo,
+ * and source link) for a single clicked GBIF sighting on demand.
+ */
+export async function fetchGbifOccurrenceDetail(
+  gbifKey: number,
+  signal?: AbortSignal
+): Promise<WildSightingDetail | null> {
+  const cached = occurrenceDetailCache.get(gbifKey);
+  if (cached) return cached;
+
+  return shareInFlight(
+    inFlightOccurrenceDetail,
+    String(gbifKey),
+    async (sharedSignal) => {
+      try {
+        const res = await fetchWithBackoff(`https://api.gbif.org/v1/occurrence/${gbifKey}`, {
+          signal: sharedSignal,
+          source: 'gbif',
+          retries: 1,
+        });
+        if (!res.ok) return null;
+        const json = (await res.json()) as GbifOccurrenceRaw;
+        const detail = parseGbifOccurrenceDetail(json, gbifKey);
+        if (detail && !sharedSignal.aborted) {
+          occurrenceDetailCache.set(gbifKey, detail);
+        }
+        return detail;
+      } catch {
+        return null;
+      }
     },
     signal
   );
@@ -1315,6 +1432,7 @@ async function getOrInferClimateEnvelope(
           if (occRes.ok) {
             const occJson = (await occRes.json()) as {
               results?: Array<{
+                key?: number;
                 decimalLatitude?: number;
                 decimalLongitude?: number;
                 basisOfRecord?: string;
@@ -1326,7 +1444,11 @@ async function getOrInferClimateEnvelope(
                 continue;
               }
               if (typeof r.decimalLatitude === 'number' && typeof r.decimalLongitude === 'number') {
-                rawPoints.push({ lat: r.decimalLatitude, lon: r.decimalLongitude });
+                rawPoints.push({
+                  lat: r.decimalLatitude,
+                  lon: r.decimalLongitude,
+                  gbifKey: typeof r.key === 'number' ? r.key : undefined,
+                });
                 if (r.countryCode) {
                   const cc = r.countryCode.toUpperCase();
                   sampledCountryCounts.set(cc, (sampledCountryCounts.get(cc) ?? 0) + 1);
@@ -1360,6 +1482,7 @@ async function getOrInferClimateEnvelope(
                 if (!res.ok) return;
                 const json = (await res.json()) as {
                   results?: Array<{
+                    key?: number;
                     decimalLatitude?: number;
                     decimalLongitude?: number;
                     basisOfRecord?: string;
@@ -1376,7 +1499,11 @@ async function getOrInferClimateEnvelope(
                     typeof r.decimalLatitude === 'number' &&
                     typeof r.decimalLongitude === 'number'
                   ) {
-                    rawPoints.push({ lat: r.decimalLatitude, lon: r.decimalLongitude });
+                    rawPoints.push({
+                      lat: r.decimalLatitude,
+                      lon: r.decimalLongitude,
+                      gbifKey: typeof r.key === 'number' ? r.key : undefined,
+                    });
                   }
                 }
               } catch {

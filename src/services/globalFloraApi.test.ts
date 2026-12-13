@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { selectStratifiedSupplementCountries } from './globalFloraApi';
+import {
+  parseGbifOccurrenceDetail,
+  selectStratifiedSupplementCountries,
+} from './globalFloraApi';
 import type { CountrySightingCluster } from '../types/plant';
 
 describe('selectStratifiedSupplementCountries', () => {
@@ -41,5 +44,77 @@ describe('selectStratifiedSupplementCountries', () => {
     expect(codes).not.toContain('BE');
     expect(codes).toContain('SE');
     expect(codes).toContain('UA');
+  });
+});
+
+describe('parseGbifOccurrenceDetail', () => {
+  it('extracts full GBIF metadata, StillImage photo, and valid reference URL', () => {
+    const detail = parseGbifOccurrenceDetail(
+      {
+        key: 4891234567,
+        decimalLatitude: 52.0907,
+        decimalLongitude: 5.1214,
+        eventDate: '2025-04-12T10:15:00',
+        year: 2025,
+        month: 4,
+        basisOfRecord: 'HUMAN_OBSERVATION',
+        country: 'Netherlands',
+        stateProvince: 'Utrecht',
+        verbatimLocality: 'Amelisweerd woodland',
+        elevation: 4.5,
+        recordedBy: 'A. Botanist',
+        datasetName: 'Observation.org, Nature data from then and now',
+        institutionCode: 'Observation.org',
+        establishmentMeans: 'INTRODUCED',
+        degreeOfEstablishment: 'ESTABLISHED',
+        coordinateUncertaintyInMeters: 15,
+        references: 'https://observation.org/observation/123456/',
+        media: [
+          { type: 'Sound', identifier: 'https://example.org/audio.mp3' },
+          { type: 'StillImage', identifier: 'https://example.org/corydalis.jpg' },
+        ],
+      },
+      4891234567
+    );
+
+    expect(detail).toEqual({
+      gbifKey: 4891234567,
+      lat: 52.0907,
+      lon: 5.1214,
+      eventDate: '2025-04-12T10:15:00',
+      year: 2025,
+      month: 4,
+      basisOfRecord: 'HUMAN_OBSERVATION',
+      country: 'Netherlands',
+      stateProvince: 'Utrecht',
+      locality: 'Amelisweerd woodland',
+      elevation: 4.5,
+      recordedBy: 'A. Botanist',
+      datasetName: 'Observation.org, Nature data from then and now',
+      institutionCode: 'Observation.org',
+      establishmentMeans: 'INTRODUCED',
+      degreeOfEstablishment: 'ESTABLISHED',
+      coordinateUncertaintyInMeters: 15,
+      photoUrl: 'https://example.org/corydalis.jpg',
+      referenceUrl: 'https://observation.org/observation/123456/',
+      gbifUrl: 'https://www.gbif.org/occurrence/4891234567',
+    });
+  });
+
+  it('ignores non-http reference URLs and returns null when coordinates are missing', () => {
+    const withoutRef = parseGbifOccurrenceDetail(
+      {
+        decimalLatitude: 48.13,
+        decimalLongitude: 11.58,
+        references: 'urn:catalog:museum:123',
+      },
+      999
+    );
+    expect(withoutRef?.gbifKey).toBe(999);
+    expect(withoutRef?.referenceUrl).toBeUndefined();
+    expect(withoutRef?.gbifUrl).toBe('https://www.gbif.org/occurrence/999');
+
+    const missingCoords = parseGbifOccurrenceDetail({ key: 999 }, 999);
+    expect(missingCoords).toBeNull();
   });
 });

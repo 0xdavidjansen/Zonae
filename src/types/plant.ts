@@ -52,6 +52,31 @@ export interface HardinessRange {
 export interface WildObservationPoint {
   lat: number;
   lon: number;
+  /** GBIF occurrence key for lazy on-click detail lookup */
+  gbifKey?: number;
+}
+
+export interface WildSightingDetail {
+  gbifKey: number;
+  lat: number;
+  lon: number;
+  eventDate?: string;
+  year?: number;
+  month?: number;
+  basisOfRecord?: string;
+  country?: string;
+  stateProvince?: string;
+  locality?: string;
+  elevation?: number;
+  recordedBy?: string;
+  datasetName?: string;
+  institutionCode?: string;
+  establishmentMeans?: string;
+  degreeOfEstablishment?: string;
+  coordinateUncertaintyInMeters?: number;
+  photoUrl?: string;
+  referenceUrl?: string;
+  gbifUrl: string;
 }
 
 export interface CountrySightingCluster {

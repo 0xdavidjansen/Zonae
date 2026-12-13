@@ -221,7 +221,7 @@ export function buildProjectionLookup(projection: GeoProjection): ProjectionGrid
 
 /**
  * Computes a viewport-resolution continuous grid lookup for the currently zoomed global view
- * so climate & plant suitability curves stay smooth and crisp at up to 14x zoom.
+ * so climate & plant suitability curves stay smooth and crisp at up to 25x zoom.
  */
 export function buildViewportProjectionLookup(
   projection: GeoProjection,
@@ -323,7 +323,7 @@ export function renderClimateRasterPixels(
   }
 
   const interiorMask = getInteriorMask(gridData);
-  const aaBand = Math.min(0.28, Math.max(0.018, 0.58 / Math.max(0.5, pixelsPerCell)));
+  const aaBand = Math.min(0.28, Math.max(0.008, 0.58 / Math.max(0.5, pixelsPerCell)));
 
   const zoneWeights = new Float32Array(lutSize);
   const usedIds = new Uint8Array(16);

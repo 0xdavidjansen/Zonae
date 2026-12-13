@@ -3247,6 +3247,274 @@ input {
 }
 
 /* ==========================================================================
+   Wild Sighting Detail Popover Card (Lazy-Loaded GBIF Occurrence Record)
+   ========================================================================== */
+
+.sighting-popover {
+  position: fixed;
+  left: 50%;
+  bottom: 58px;
+  transform: translateX(-50%);
+  z-index: 27;
+  width: min(410px, calc(100vw - 28px));
+  background: var(--surface-paper);
+  backdrop-filter: blur(14px);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+  color: var(--ink-primary);
+}
+
+.sighting-popover__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 11px 8px 13px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: rgba(252, 250, 245, 0.72);
+}
+
+.sighting-popover__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 0.79rem;
+}
+
+.sighting-popover__title strong {
+  font-weight: 700;
+  color: var(--ink-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sighting-popover__id {
+  font-family: var(--font-mono);
+  font-size: 0.67rem;
+  color: var(--ink-muted);
+  flex-shrink: 0;
+}
+
+.sighting-popover__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.sighting-popover__close:hover {
+  background: var(--surface-paper-muted);
+  color: var(--ink-primary);
+}
+
+.sighting-popover__loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 16px 14px;
+  font-size: 0.77rem;
+  color: var(--ink-secondary);
+}
+
+.sighting-popover__spin {
+  animation: sighting-spin 900ms linear infinite;
+  color: #6b21a8;
+  flex-shrink: 0;
+}
+
+@keyframes sighting-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.sighting-popover__body {
+  padding: 11px 13px;
+}
+
+.sighting-popover__main {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+}
+
+.sighting-popover__thumb-link {
+  display: block;
+  width: 78px;
+  height: 78px;
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-paper-muted);
+  flex-shrink: 0;
+}
+
+.sighting-popover__thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.sighting-popover__info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sighting-popover__place {
+  font-size: 0.81rem;
+  font-weight: 600;
+  line-height: 1.32;
+  color: var(--ink-primary);
+}
+
+.sighting-popover__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 9px;
+  font-size: 0.71rem;
+  color: var(--ink-secondary);
+}
+
+.sighting-popover__meta-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sighting-popover__uncertainty {
+  font-family: var(--font-mono);
+  font-size: 0.67rem;
+  color: var(--ink-muted);
+}
+
+.sighting-popover__badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.sighting-popover__badge {
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  background: rgba(107, 33, 168, 0.1);
+  color: #581c87;
+  font-size: 0.67rem;
+  font-weight: 600;
+}
+
+.sighting-popover__facts {
+  margin: 2px 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 0.71rem;
+}
+
+.sighting-popover__facts > div {
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sighting-popover__facts dt {
+  color: var(--ink-muted);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.sighting-popover__facts dd {
+  margin: 0;
+  color: var(--ink-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sighting-popover__error {
+  margin: 0 0 6px;
+  font-size: 0.75rem;
+  color: var(--accent-terracotta);
+}
+
+.sighting-popover__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 13px;
+  border-top: 1px solid var(--border-subtle);
+  background: rgba(246, 243, 234, 0.68);
+}
+
+.sighting-popover__action {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border: 1px solid rgba(45, 106, 79, 0.28);
+  border-radius: var(--radius-pill);
+  background: var(--surface-active);
+  color: var(--accent-moss-strong);
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.sighting-popover__action:hover {
+  background: var(--accent-moss);
+  border-color: var(--accent-moss);
+  color: #fcfaf5;
+}
+
+.sighting-popover__links {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.sighting-popover__link,
+.sighting-popover__retry {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--accent-moss-strong);
+  text-decoration: none;
+  background: transparent;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+}
+
+.sighting-popover__link:hover,
+.sighting-popover__retry:hover {
+  text-decoration: underline;
+}
+
+/* ==========================================================================
    Responsive Adjustments
    ========================================================================== */
 
@@ -3291,6 +3559,10 @@ input {
     max-height: 46vh;
   }
 
+  .sighting-popover {
+    bottom: 62px;
+  }
+
   .map-attribution {
     display: none;
   }
@@ -3309,5 +3581,10 @@ input {
     width: calc(100vw - 28px);
     max-height: 50vh;
     bottom: auto;
+  }
+
+  .sighting-popover__thumb-link {
+    width: 62px;
+    height: 62px;
   }
 }

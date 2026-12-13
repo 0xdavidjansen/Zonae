@@ -15,6 +15,10 @@ import {
   MapPin,
   Eye,
   EyeOff,
+  ExternalLink,
+  Loader2,
+  Calendar,
+  Mountain,
 } from 'lucide-react';
 import { KOPPEN_BY_ID } from '../data/koppenZones';
 import { MAP_ORIENTATION_CITIES } from '../data/mapCities';
@@ -26,6 +30,7 @@ import {
 } from '../services/climateGridService';
 import {
   fetchCountryWildSightings,
+  fetchGbifOccurrenceDetail,
   type LocationClimateFilter,
 } from '../services/globalFloraApi';
 import {
@@ -59,6 +64,7 @@ import type {
   CountrySightingCluster,
   PlantProfile,
   SurvivalVerdict,
+  WildSightingDetail,
 } from '../types/plant';
 
 interface WorldClimateMapProps {
@@ -93,12 +99,21 @@ interface ProjectedCountryCluster extends CountrySightingCluster {
   label: string;
 }
 
+interface ProjectedSightingDot {
+  mx: number;
+  my: number;
+  lat: number;
+  lon: number;
+  gbifKey?: number;
+  countryName?: string;
+}
+
 interface ExpandedCountryState {
   countryCode: string;
   countryName: string;
   totalCount: number;
   rawFetched: number;
-  points: Array<[number, number]>;
+  points: ProjectedSightingDot[];
 }
 
 interface HoverClusterState {
@@ -107,6 +122,23 @@ interface HoverClusterState {
   y: number;
   preferLeft: boolean;
   preferTop: boolean;
+}
+
+interface HoverSightingState {
+  dot: ProjectedSightingDot;
+  x: number;
+  y: number;
+  preferLeft: boolean;
+  preferTop: boolean;
+}
+
+interface SelectedSightingState {
+  plantId: string | null;
+  dot: ProjectedSightingDot;
+  loading: boolean;
+  detail: WildSightingDetail | null;
+  error: boolean;
+  photoFailed: boolean;
 }
 
 interface ViewportMetrics {
@@ -135,6 +167,69 @@ function formatCompactSightingCount(n: number): string {
   if (n >= 10_000) return `${Math.round(n / 1_000)}k`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
   return String(n);
+}
+
+function formatBasisOfRecord(basis?: string): string {
+  switch (basis) {
+    case 'HUMAN_OBSERVATION':
+      return 'Field observation';
+    case 'PRESERVED_SPECIMEN':
+      return 'Herbarium specimen';
+    case 'MACHINE_OBSERVATION':
+      return 'Sensor / automated observation';
+    case 'MATERIAL_SAMPLE':
+      return 'Material sample';
+    case 'OBSERVATION':
+      return 'Observation';
+    default:
+      return 'Wild sighting';
+  }
+}
+
+function formatSightingDate(detail: WildSightingDetail): string | null {
+  if (detail.eventDate) {
+    const isoPart = detail.eventDate.split('T')[0];
+    const parts = isoPart.split('-');
+    const parsed = new Date(isoPart);
+    if (!Number.isNaN(parsed.getTime())) {
+      if (parts.length >= 3) {
+        return parsed.toLocaleDateString('en-US', {
+          day: 'numeric',
+          month: 'short',
+          year: 'numeric',
+          timeZone: 'UTC',
+        });
+      }
+      if (parts.length === 2) {
+        return parsed.toLocaleDateString('en-US', {
+          month: 'short',
+          year: 'numeric',
+          timeZone: 'UTC',
+        });
+      }
+    }
+    return isoPart;
+  }
+  if (detail.year) {
+    if (detail.month && detail.month >= 1 && detail.month <= 12) {
+      const d = new Date(Date.UTC(detail.year, detail.month - 1, 1));
+      return d.toLocaleDateString('en-US', { month: 'short', year: 'numeric', timeZone: 'UTC' });
+    }
+    return String(detail.year);
+  }
+  return null;
+}
+
+function formatStatusBadge(raw?: string): string | null {
+  if (!raw) return null;
+  const clean = raw.replace(/_/g, ' ').toLowerCase();
+  return clean.replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+function formatUncertainty(meters?: number): string | null {
+  if (typeof meters !== 'number' || meters <= 0) return null;
+  if (meters >= 1000) return `±${(meters / 1000).toFixed(1)} km`;
+  return `±${Math.round(meters)} m`;
 }
 
 function makeViewKey(vp: ViewportMetrics, t: ZoomTransform): string {
@@ -189,17 +284,24 @@ export function WorldClimateMap({
 
   const [showBorders, setShowBorders] = useState(true);
   const [showGraticule, setShowGraticule] = useState(true);
-  const [showWildDots, setShowWildDots] = useState(true);
+  const [showWildDots, setShowWildDots] = useState(false);
   const [hoverInfo, setHoverInfo] = useState<HoverTooltipState | null>(null);
   const [hoverClusterState, setHoverClusterState] = useState<
     (HoverClusterState & { plantId: string | null }) | null
   >(null);
+  const [hoverSightingState, setHoverSightingState] = useState<
+    (HoverSightingState & { plantId: string | null }) | null
+  >(null);
+  const [selectedSightingState, setSelectedSightingState] = useState<SelectedSightingState | null>(
+    null
+  );
   const [expandedState, setExpandedState] = useState<{
     plantId: string | null;
     countries: Record<string, ExpandedCountryState>;
     loading: string[];
   }>({ plantId: null, countries: {}, loading: [] });
   const countryExpandAbortsRef = useRef<Map<string, AbortController>>(new Map());
+  const sightingAbortRef = useRef<AbortController | null>(null);
 
   const activePlantId = selectedPlant?.id ?? null;
   const hasSuitabilityModel =
@@ -218,6 +320,14 @@ export function WorldClimateMap({
   const hoverCluster =
     hoverClusterState && hoverClusterState.plantId === activePlantId ? hoverClusterState : null;
 
+  const hoverSighting =
+    hoverSightingState && hoverSightingState.plantId === activePlantId ? hoverSightingState : null;
+
+  const selectedSighting =
+    selectedSightingState && selectedSightingState.plantId === activePlantId
+      ? selectedSightingState
+      : null;
+
   const setHoverCluster = useCallback(
     (next: HoverClusterState | null) => {
       setHoverClusterState(next ? { ...next, plantId: activePlantId } : null);
@@ -225,12 +335,21 @@ export function WorldClimateMap({
     [activePlantId]
   );
 
-  // Abort any in-flight per-country sighting fetches when active plant changes or on unmount
+  const setHoverSighting = useCallback(
+    (next: HoverSightingState | null) => {
+      setHoverSightingState(next ? { ...next, plantId: activePlantId } : null);
+    },
+    [activePlantId]
+  );
+
+  // Abort any in-flight per-country or sighting detail fetches when active plant changes or on unmount
   useEffect(() => {
     const aborts = countryExpandAbortsRef.current;
     return () => {
       for (const ctrl of aborts.values()) ctrl.abort();
       aborts.clear();
+      sightingAbortRef.current?.abort();
+      sightingAbortRef.current = null;
     };
   }, [activePlantId]);
 
@@ -296,18 +415,82 @@ export function WorldClimateMap({
   }, [projection, selectedPlant?.countrySightings]);
 
   // Pre-project fallback wild sightings once per selected plant (used for saved/non-faceted records)
-  const projectedWildDots = useMemo(() => {
+  const projectedWildDots = useMemo<ProjectedSightingDot[]>(() => {
     const obs = selectedPlant?.wildObservations;
     if (!obs || obs.length === 0) return [];
-    const pts: Array<[number, number]> = [];
+    const pts: ProjectedSightingDot[] = [];
     for (const o of obs) {
       const pt = projection([o.lon, o.lat]);
-      if (pt) pts.push([pt[0], pt[1]]);
+      if (pt) {
+        pts.push({ mx: pt[0], my: pt[1], lat: o.lat, lon: o.lon, gbifKey: o.gbifKey });
+      }
     }
     return pts;
   }, [projection, selectedPlant?.wildObservations]);
 
   const hasCountryClusters = projectedCountryClusters.length > 0;
+
+  const activeSightingDotGroups = useMemo<ProjectedSightingDot[][]>(() => {
+    if (hasCountryClusters) {
+      return Object.values(expandedCountries).map((entry) => entry.points);
+    }
+    return projectedWildDots.length > 0 ? [projectedWildDots] : [];
+  }, [expandedCountries, hasCountryClusters, projectedWildDots]);
+
+  const handleCloseSightingDetail = useCallback(() => {
+    sightingAbortRef.current?.abort();
+    sightingAbortRef.current = null;
+    setSelectedSightingState(null);
+  }, []);
+
+  const handleSelectSightingDot = useCallback(
+    (dot: ProjectedSightingDot) => {
+      sightingAbortRef.current?.abort();
+      sightingAbortRef.current = null;
+
+      if (!dot.gbifKey) {
+        setSelectedSightingState({
+          plantId: activePlantId,
+          dot,
+          loading: false,
+          detail: null,
+          error: false,
+          photoFailed: false,
+        });
+        return;
+      }
+
+      const ctrl = new AbortController();
+      sightingAbortRef.current = ctrl;
+      setSelectedSightingState({
+        plantId: activePlantId,
+        dot,
+        loading: true,
+        detail: null,
+        error: false,
+        photoFailed: false,
+      });
+
+      fetchGbifOccurrenceDetail(dot.gbifKey, ctrl.signal)
+        .then((detail) => {
+          if (ctrl.signal.aborted) return;
+          setSelectedSightingState((prev) =>
+            prev && prev.dot.gbifKey === dot.gbifKey
+              ? { ...prev, loading: false, detail, error: detail === null }
+              : prev
+          );
+        })
+        .catch(() => {
+          if (ctrl.signal.aborted) return;
+          setSelectedSightingState((prev) =>
+            prev && prev.dot.gbifKey === dot.gbifKey
+              ? { ...prev, loading: false, detail: null, error: true }
+              : prev
+          );
+        });
+    },
+    [activePlantId]
+  );
 
   const handleToggleCountryCluster = useCallback(
     (cluster: ProjectedCountryCluster) => {
@@ -322,6 +505,9 @@ export function WorldClimateMap({
           delete nextCountries[code];
           return { ...prev, countries: nextCountries };
         });
+        setSelectedSightingState((prev) =>
+          prev && prev.dot.countryName === cluster.countryName ? null : prev
+        );
         return;
       }
 
@@ -346,10 +532,19 @@ export function WorldClimateMap({
       )
         .then((res) => {
           if (ctrl.signal.aborted) return;
-          const pts: Array<[number, number]> = [];
+          const pts: ProjectedSightingDot[] = [];
           for (const o of res.points) {
             const pt = projection([o.lon, o.lat]);
-            if (pt) pts.push([pt[0], pt[1]]);
+            if (pt) {
+              pts.push({
+                mx: pt[0],
+                my: pt[1],
+                lat: o.lat,
+                lon: o.lon,
+                gbifKey: o.gbifKey,
+                countryName: cluster.countryName,
+              });
+            }
           }
           setExpandedState((prev) => {
             const base =
@@ -393,7 +588,10 @@ export function WorldClimateMap({
   const handleCollapseAllCountries = useCallback(() => {
     for (const ctrl of countryExpandAbortsRef.current.values()) ctrl.abort();
     countryExpandAbortsRef.current.clear();
+    sightingAbortRef.current?.abort();
+    sightingAbortRef.current = null;
     setExpandedState({ plantId: activePlantId, countries: {}, loading: [] });
+    setSelectedSightingState(null);
   }, [activePlantId]);
 
   // Pre-project pinned location once per pin
@@ -844,42 +1042,52 @@ export function WorldClimateMap({
     ctx.stroke(spherePath);
 
     // 6b. Wild & naturalized GBIF sighting dots (expanded countries, or fallback sample for legacy saved plants)
-    if (showWildDots) {
+    if (showWildDots && activeSightingDotGroups.length > 0) {
       const zoomBoost = Math.min(1.45, 0.92 + Math.log2(Math.max(1, t.k)) * 0.22);
       const coreR = 2.6 * zoomBoost * invScale;
       const haloR = 5.0 * zoomBoost * invScale;
 
-      const dotGroups: Array<Array<[number, number]>> = hasCountryClusters
-        ? Object.values(expandedCountries).map((entry) => entry.points)
-        : projectedWildDots.length > 0
-          ? [projectedWildDots]
-          : [];
-
-      if (dotGroups.length > 0) {
-        ctx.fillStyle = 'rgba(192, 86, 33, 0.20)';
-        for (let g = 0; g < dotGroups.length; g++) {
-          const pts = dotGroups[g];
-          for (let i = 0; i < pts.length; i++) {
-            const [wx, wy] = pts[i];
-            ctx.beginPath();
-            ctx.arc(wx, wy, haloR, 0, Math.PI * 2);
-            ctx.fill();
-          }
+      ctx.fillStyle = 'rgba(192, 86, 33, 0.20)';
+      for (let g = 0; g < activeSightingDotGroups.length; g++) {
+        const pts = activeSightingDotGroups[g];
+        for (let i = 0; i < pts.length; i++) {
+          const d = pts[i];
+          ctx.beginPath();
+          ctx.arc(d.mx, d.my, haloR, 0, Math.PI * 2);
+          ctx.fill();
         }
+      }
 
-        ctx.fillStyle = 'rgba(192, 86, 33, 0.92)';
-        ctx.strokeStyle = 'rgba(252, 250, 245, 0.94)';
-        ctx.lineWidth = 0.85 * invScale;
-        for (let g = 0; g < dotGroups.length; g++) {
-          const pts = dotGroups[g];
-          for (let i = 0; i < pts.length; i++) {
-            const [wx, wy] = pts[i];
-            ctx.beginPath();
-            ctx.arc(wx, wy, coreR, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.stroke();
-          }
+      ctx.fillStyle = 'rgba(192, 86, 33, 0.92)';
+      ctx.strokeStyle = 'rgba(252, 250, 245, 0.94)';
+      ctx.lineWidth = 0.85 * invScale;
+      for (let g = 0; g < activeSightingDotGroups.length; g++) {
+        const pts = activeSightingDotGroups[g];
+        for (let i = 0; i < pts.length; i++) {
+          const d = pts[i];
+          ctx.beginPath();
+          ctx.arc(d.mx, d.my, coreR, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
         }
+      }
+
+      // Highlight hovered or active clicked sighting dot with crisp focus ring
+      const focusDot = selectedSighting?.dot ?? hoverSighting?.dot ?? null;
+      if (focusDot) {
+        const isSelected = Boolean(selectedSighting);
+        ctx.beginPath();
+        ctx.arc(focusDot.mx, focusDot.my, (isSelected ? 8.5 : 7.0) * invScale, 0, Math.PI * 2);
+        ctx.fillStyle = isSelected ? 'rgba(20, 34, 28, 0.16)' : 'rgba(192, 86, 33, 0.28)';
+        ctx.fill();
+
+        ctx.beginPath();
+        ctx.arc(focusDot.mx, focusDot.my, (isSelected ? 4.8 : 4.1) * invScale, 0, Math.PI * 2);
+        ctx.fillStyle = isSelected ? '#1a2e25' : '#9c3f14';
+        ctx.fill();
+        ctx.lineWidth = 1.9 * invScale;
+        ctx.strokeStyle = '#fcfaf5';
+        ctx.stroke();
       }
     }
 
@@ -1068,17 +1276,19 @@ export function WorldClimateMap({
 
     ctx.restore();
   }, [
+    activeSightingDotGroups,
     bordersPath,
     expandedCountries,
     graticulePath,
     hasCountryClusters,
     hoverCluster,
+    hoverSighting,
     landPath,
     loadingCountryCodes,
     projectedCities,
     projectedCountryClusters,
     projectedPin,
-    projectedWildDots,
+    selectedSighting,
     showBorders,
     showGraticule,
     showWildDots,
@@ -1187,12 +1397,13 @@ export function WorldClimateMap({
     if (!canvas) return;
 
     const zoomBehavior = zoom<HTMLCanvasElement, unknown>()
-      .scaleExtent([0.8, 14])
+      .scaleExtent([0.8, 25])
       .on('start', () => {
         isDraggingRef.current = true;
         canvas.classList.add('is-dragging');
         setHoverInfo(null);
         setHoverClusterState(null);
+        setHoverSightingState(null);
       })
       .on('zoom', (event) => {
         transformRef.current = event.transform;
@@ -1299,6 +1510,42 @@ export function WorldClimateMap({
     [expandedCountries, hasCountryClusters, projectedCountryClusters, showWildDots]
   );
 
+  // Hit-test screen-space expanded wild sighting dots (picks closest dot within 9.5px)
+  const hitTestSightingDot = useCallback(
+    (clientX: number, clientY: number): ProjectedSightingDot | null => {
+      if (!showWildDots || activeSightingDotGroups.length === 0) return null;
+      const canvas = canvasRef.current;
+      if (!canvas) return null;
+
+      const rect = canvas.getBoundingClientRect();
+      const px = clientX - rect.left;
+      const py = clientY - rect.top;
+      const t = transformRef.current;
+      const { baseScale, offsetX, offsetY } = viewportRef.current;
+
+      const maxDistSq = 9.5 * 9.5;
+      let bestDot: ProjectedSightingDot | null = null;
+      let bestDistSq = maxDistSq;
+
+      for (const group of activeSightingDotGroups) {
+        for (let i = 0; i < group.length; i++) {
+          const d = group[i];
+          const sx = t.x + t.k * (offsetX + d.mx * baseScale);
+          const sy = t.y + t.k * (offsetY + d.my * baseScale);
+          const dx = px - sx;
+          const dy = py - sy;
+          const distSq = dx * dx + dy * dy;
+          if (distSq <= bestDistSq) {
+            bestDistSq = distSq;
+            bestDot = d;
+          }
+        }
+      }
+      return bestDot;
+    },
+    [activeSightingDotGroups, showWildDots]
+  );
+
   const handleMouseMove = useCallback(
     (e: React.MouseEvent<HTMLCanvasElement>) => {
       if (isDraggingRef.current) return;
@@ -1316,12 +1563,30 @@ export function WorldClimateMap({
           preferLeft: x > rect.width - 270,
           preferTop: y > rect.height - 140,
         });
+        if (hoverSighting) setHoverSighting(null);
         setHoverInfo(null);
         onHoverZoneChange?.(null);
         return;
       }
       if (hoverCluster) {
         setHoverCluster(null);
+      }
+
+      const hitDot = hitTestSightingDot(e.clientX, e.clientY);
+      if (hitDot) {
+        setHoverSighting({
+          dot: hitDot,
+          x,
+          y,
+          preferLeft: x > rect.width - 270,
+          preferTop: y > rect.height - 130,
+        });
+        setHoverInfo(null);
+        onHoverZoneChange?.(null);
+        return;
+      }
+      if (hoverSighting) {
+        setHoverSighting(null);
       }
 
       const geo = screenToGeo(e.clientX, e.clientY);
@@ -1369,18 +1634,22 @@ export function WorldClimateMap({
       dataset,
       hasSuitabilityModel,
       hitTestCountryCluster,
+      hitTestSightingDot,
       hoverCluster,
+      hoverSighting,
       layerMode,
       onHoverZoneChange,
       screenToGeo,
       selectedPlant,
       setHoverCluster,
+      setHoverSighting,
     ]
   );
 
   const handleMouseLeave = useCallback(() => {
     setHoverInfo(null);
     setHoverClusterState(null);
+    setHoverSightingState(null);
     onHoverZoneChange?.(null);
   }, [onHoverZoneChange]);
 
@@ -1402,6 +1671,12 @@ export function WorldClimateMap({
         return;
       }
 
+      const hitDot = hitTestSightingDot(e.clientX, e.clientY);
+      if (hitDot) {
+        handleSelectSightingDot(hitDot);
+        return;
+      }
+
       const geo = screenToGeo(e.clientX, e.clientY);
       if (!geo) return;
       const [lon, lat] = geo;
@@ -1413,7 +1688,28 @@ export function WorldClimateMap({
         onSelectLocation(point);
       }
     },
-    [dataset, handleToggleCountryCluster, hitTestCountryCluster, onSelectLocation, screenToGeo]
+    [
+      dataset,
+      handleSelectSightingDot,
+      handleToggleCountryCluster,
+      hitTestCountryCluster,
+      hitTestSightingDot,
+      onSelectLocation,
+      screenToGeo,
+    ]
+  );
+
+  const handleInspectSightingClimate = useCallback(
+    (lat: number, lon: number) => {
+      const point = getClimateAt(dataset, lat, lon, {
+        includeCountry: true,
+        snapCoastal: true,
+      });
+      if (point) {
+        onSelectLocation(point);
+      }
+    },
+    [dataset, onSelectLocation]
   );
 
   const handleZoomBy = (factor: number) => {
@@ -1448,17 +1744,58 @@ export function WorldClimateMap({
     };
   }, [hoverCluster]);
 
+  const sightingTooltipStyle = useMemo(() => {
+    if (!hoverSighting) return undefined;
+    return {
+      left: `${hoverSighting.preferLeft ? hoverSighting.x - 16 : hoverSighting.x + 16}px`,
+      top: `${hoverSighting.preferTop ? hoverSighting.y - 16 : hoverSighting.y + 16}px`,
+      transform: `translate(${hoverSighting.preferLeft ? '-100%' : '0'}, ${hoverSighting.preferTop ? '-100%' : '0'})`,
+    };
+  }, [hoverSighting]);
+
   const expandedList = Object.values(expandedCountries);
   const hasAnySightings =
     hasCountryClusters ||
     Boolean(selectedPlant?.wildObservations && selectedPlant.wildObservations.length > 0);
+
+  const sightingDetail = selectedSighting?.detail ?? null;
+  const sightingPlace = useMemo(() => {
+    if (!selectedSighting) return null;
+    const parts: string[] = [];
+    const candidates = [
+      sightingDetail?.locality,
+      sightingDetail?.stateProvince,
+      sightingDetail?.country ?? selectedSighting.dot.countryName,
+    ];
+    for (const part of candidates) {
+      const trimmed = part?.trim();
+      if (trimmed && !parts.some((p) => p.toLowerCase() === trimmed.toLowerCase())) {
+        parts.push(trimmed);
+      }
+    }
+    return parts.length > 0 ? parts.join(', ') : null;
+  }, [selectedSighting, sightingDetail]);
+
+  const sightingDateLabel = sightingDetail ? formatSightingDate(sightingDetail) : null;
+  const sightingUncertainty = sightingDetail
+    ? formatUncertainty(sightingDetail.coordinateUncertaintyInMeters)
+    : null;
+  const sightingStatusBadges = useMemo(() => {
+    if (!sightingDetail) return [];
+    const out: string[] = [];
+    const est = formatStatusBadge(sightingDetail.establishmentMeans);
+    const deg = formatStatusBadge(sightingDetail.degreeOfEstablishment);
+    if (est) out.push(est);
+    if (deg && deg.toLowerCase() !== est?.toLowerCase()) out.push(deg);
+    return out;
+  }, [sightingDetail]);
 
   return (
     <div ref={containerRef} className="map-stage" id="world-climate-map-stage">
       <canvas
         ref={canvasRef}
         id="world-climate-canvas"
-        className={`map-canvas ${hoverInfo || hoverCluster ? 'is-land' : ''}`}
+        className={`map-canvas ${hoverInfo || hoverCluster || hoverSighting ? 'is-land' : ''}`}
         onMouseMove={handleMouseMove}
         onMouseLeave={handleMouseLeave}
         onMouseDown={handleMouseDown}
@@ -1497,7 +1834,14 @@ export function WorldClimateMap({
               type="button"
               id="toggle-wild-sightings-btn"
               className={`suitability-clear-btn ${showWildDots ? 'is-active' : ''}`}
-              onClick={() => setShowWildDots((v) => !v)}
+              onClick={() => {
+                if (showWildDots) {
+                  handleCloseSightingDetail();
+                  setHoverSightingState(null);
+                  setHoverClusterState(null);
+                }
+                setShowWildDots(!showWildDots);
+              }}
               aria-pressed={showWildDots}
               title={
                 hasCountryClusters
@@ -1635,8 +1979,30 @@ export function WorldClimateMap({
         </div>
       )}
 
+      {/* Individual Wild Sighting Dot Hover Tooltip */}
+      {!hoverCluster && hoverSighting && sightingTooltipStyle && (
+        <div className="map-tooltip" style={sightingTooltipStyle} role="status" aria-live="polite">
+          <div className="map-tooltip__header">
+            <span className="suitability-dot suitability-dot--wild" />
+            <span className="map-tooltip__code">
+              {hoverSighting.dot.countryName ?? 'Wild & naturalized sighting'}
+            </span>
+          </div>
+          <div className="map-tooltip__meta">
+            <span className="mono-coords">
+              {formatCoords(hoverSighting.dot.lat, hoverSighting.dot.lon)}
+            </span>
+          </div>
+          <div className="map-tooltip__hint">
+            {hoverSighting.dot.gbifKey
+              ? 'Click dot to load full GBIF record'
+              : 'Click dot to inspect coordinates'}
+          </div>
+        </div>
+      )}
+
       {/* Featherlight Cursor Tooltip */}
-      {!hoverCluster && hoverInfo && tooltipStyle && (
+      {!hoverCluster && !hoverSighting && hoverInfo && tooltipStyle && (
         <div className="map-tooltip" style={tooltipStyle} role="status" aria-live="polite">
           {selectedPlant && hoverInfo.plantVerdict && (
             <div className={`map-tooltip__verdict map-tooltip__verdict--${hoverInfo.plantVerdict}`}>
@@ -1710,6 +2076,194 @@ export function WorldClimateMap({
           </div>
           <div className="map-tooltip__hint">Click to inspect climate &amp; matching flora</div>
         </div>
+      )}
+
+      {/* Lazy-Loaded GBIF Wild Sighting Detail Card */}
+      {showWildDots && selectedSighting && (
+        <aside
+          className="sighting-popover"
+          aria-label="Wild sighting record details"
+          role="dialog"
+        >
+          <div className="sighting-popover__header">
+            <div className="sighting-popover__title">
+              <span className="suitability-dot suitability-dot--wild" />
+              <strong>
+                {sightingDetail
+                  ? formatBasisOfRecord(sightingDetail.basisOfRecord)
+                  : 'Wild sighting (GBIF)'}
+              </strong>
+              {selectedSighting.dot.gbifKey && (
+                <span className="sighting-popover__id">#{selectedSighting.dot.gbifKey}</span>
+              )}
+            </div>
+            <button
+              type="button"
+              className="sighting-popover__close"
+              onClick={handleCloseSightingDetail}
+              aria-label="Close sighting details"
+              title="Close sighting details"
+            >
+              <X size={14} />
+            </button>
+          </div>
+
+          {selectedSighting.loading ? (
+            <div className="sighting-popover__loading">
+              <Loader2 size={15} className="sighting-popover__spin" />
+              <span>Loading GBIF occurrence record…</span>
+            </div>
+          ) : selectedSighting.error ? (
+            <div className="sighting-popover__body">
+              <p className="sighting-popover__error">
+                Could not fetch full GBIF details right now.
+              </p>
+              <div className="sighting-popover__meta">
+                {selectedSighting.dot.countryName && (
+                  <span>{selectedSighting.dot.countryName}</span>
+                )}
+                <span className="mono-coords">
+                  {formatCoords(selectedSighting.dot.lat, selectedSighting.dot.lon)}
+                </span>
+              </div>
+            </div>
+          ) : (
+            <div className="sighting-popover__body">
+              <div className="sighting-popover__main">
+                {sightingDetail?.photoUrl && !selectedSighting.photoFailed && (
+                  <a
+                    href={sightingDetail.photoUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="sighting-popover__thumb-link"
+                    title="Open full observation photo"
+                  >
+                    <img
+                      src={sightingDetail.photoUrl}
+                      alt={`${selectedPlant?.commonName ?? 'Plant'} sighting`}
+                      className="sighting-popover__thumb"
+                      loading="lazy"
+                      onError={() =>
+                        setSelectedSightingState((prev) =>
+                          prev ? { ...prev, photoFailed: true } : prev
+                        )
+                      }
+                    />
+                  </a>
+                )}
+
+                <div className="sighting-popover__info">
+                  {sightingPlace && (
+                    <div className="sighting-popover__place">{sightingPlace}</div>
+                  )}
+
+                  <div className="sighting-popover__meta">
+                    {sightingDateLabel && (
+                      <span className="sighting-popover__meta-item">
+                        <Calendar size={11} />
+                        {sightingDateLabel}
+                      </span>
+                    )}
+                    {typeof sightingDetail?.elevation === 'number' && (
+                      <span className="sighting-popover__meta-item">
+                        <Mountain size={11} />
+                        {Math.round(sightingDetail.elevation).toLocaleString()} m
+                      </span>
+                    )}
+                    <span className="mono-coords">
+                      {formatCoords(selectedSighting.dot.lat, selectedSighting.dot.lon)}
+                    </span>
+                    {sightingUncertainty && (
+                      <span className="sighting-popover__uncertainty" title="Coordinate uncertainty">
+                        {sightingUncertainty}
+                      </span>
+                    )}
+                  </div>
+
+                  {sightingStatusBadges.length > 0 && (
+                    <div className="sighting-popover__badges">
+                      {sightingStatusBadges.map((badge) => (
+                        <span key={badge} className="sighting-popover__badge">
+                          {badge}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {(sightingDetail?.recordedBy ||
+                    sightingDetail?.datasetName ||
+                    sightingDetail?.institutionCode) && (
+                    <dl className="sighting-popover__facts">
+                      {sightingDetail.recordedBy && (
+                        <div>
+                          <dt>Observer</dt>
+                          <dd>{sightingDetail.recordedBy}</dd>
+                        </div>
+                      )}
+                      {(sightingDetail.datasetName || sightingDetail.institutionCode) && (
+                        <div>
+                          <dt>Dataset</dt>
+                          <dd>
+                            {sightingDetail.datasetName ?? sightingDetail.institutionCode}
+                          </dd>
+                        </div>
+                      )}
+                    </dl>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="sighting-popover__footer">
+            <button
+              type="button"
+              className="sighting-popover__action"
+              onClick={() =>
+                handleInspectSightingClimate(selectedSighting.dot.lat, selectedSighting.dot.lon)
+              }
+            >
+              <MapPin size={12} />
+              <span>Inspect climate here</span>
+            </button>
+            <div className="sighting-popover__links">
+              {selectedSighting.error && selectedSighting.dot.gbifKey && (
+                <button
+                  type="button"
+                  className="sighting-popover__retry"
+                  onClick={() => handleSelectSightingDot(selectedSighting.dot)}
+                >
+                  Retry
+                </button>
+              )}
+              {sightingDetail?.referenceUrl && (
+                <a
+                  href={sightingDetail.referenceUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="sighting-popover__link"
+                >
+                  <span>Source</span>
+                  <ExternalLink size={11} />
+                </a>
+              )}
+              {(sightingDetail?.gbifUrl || selectedSighting.dot.gbifKey) && (
+                <a
+                  href={
+                    sightingDetail?.gbifUrl ??
+                    `https://www.gbif.org/occurrence/${selectedSighting.dot.gbifKey}`
+                  }
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="sighting-popover__link"
+                >
+                  <span>GBIF</span>
+                  <ExternalLink size={11} />
+                </a>
+              )}
+            </div>
+          </div>
+        </aside>
       )}
 
       {/* Bottom-Center Map Controls */}
