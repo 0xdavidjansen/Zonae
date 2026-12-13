@@ -2,6 +2,7 @@ import { useState, useMemo, useRef, useEffect } from 'react';
 import { Search, X, MapPin, Loader2 } from 'lucide-react';
 import { REFERENCE_CITIES } from '../data/referenceCities';
 import type { ClimateLayerMode, ReferenceCity, TemperatureUnit } from '../types/climate';
+import { parseCoordinateQuery } from '../utils/coordinates';
 import { ZonaeLogo } from './ZonaeLogo';
 
 interface TopBarProps {
@@ -48,17 +49,6 @@ function mapGeocodingResult(item: OpenMeteoGeocodingItem): ReferenceCity {
     lon: item.longitude,
     note,
   };
-}
-
-function parseCoordinateQuery(raw: string): { lat: number; lon: number } | null {
-  const cleaned = raw.trim();
-  const match = cleaned.match(/^(-?\d+(?:\.\d+)?)\s*[,;\s]\s*(-?\d+(?:\.\d+)?)$/);
-  if (!match) return null;
-  const lat = Number(match[1]);
-  const lon = Number(match[2]);
-  if (Number.isNaN(lat) || Number.isNaN(lon)) return null;
-  if (lat < -90 || lat > 90 || lon < -180 || lon > 180) return null;
-  return { lat, lon };
 }
 
 export function TopBar({

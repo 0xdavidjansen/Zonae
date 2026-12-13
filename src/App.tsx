@@ -485,7 +485,6 @@ export function App() {
               dataset={dataset}
               selectedPlant={selectedPlant}
               isSelectedPlantSaved={Boolean(selectedPlant && savedPlantIdSet.has(selectedPlant.id))}
-              isLoadingPhoto={false}
               loadingGlobalPlant={loadingGlobalPlant}
               pinnedLocation={pinnedLocation}
               focusedZoneId={focusedZoneId}

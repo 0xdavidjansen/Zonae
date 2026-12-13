@@ -1,4 +1,4 @@
-import type { ClimatePointData, KoppenCode, UsdaZoneCode } from './climate';
+import type { KoppenCode, UsdaZoneCode } from './climate';
 
 /**
  * Domain contracts for the Zonae Global Botanical Encyclopedia,
@@ -111,19 +111,3 @@ export interface PlantSurvivalAssessment {
   careNotes: string[];
 }
 
-export interface PlantCompatibilityEngine {
-  evaluatePlantAtLocation(
-    plant: PlantProfile,
-    location: ClimatePointData
-  ): PlantSurvivalAssessment;
-  findPlantsForLocation(
-    location: ClimatePointData,
-    filters?: {
-      encyclopediaGroup?: EncyclopediaGroup;
-      originRegion?: OriginRegion;
-      category?: PlantCategory;
-      sunlight?: SunlightRequirement;
-      water?: WaterRequirement;
-    }
-  ): PlantSurvivalAssessment[];
-}

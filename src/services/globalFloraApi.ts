@@ -224,10 +224,6 @@ const gbifSpeciesMetaCache = new Map<number, GlobalPlantSearchResult | null>();
 const hydratedPlantCache = new Map<string, PlantProfile>();
 const envelopeCache = new Map<string, InferredClimateEnvelope>();
 const compactEnvelopeCache = new Map<string, CompactPersistedEnvelope>();
-const photoCache = new Map<
-  string,
-  { url?: string; fallbackUrl?: string; attribution?: string; wikipediaUrl?: string }
->();
 
 const GBIF_BACKBONE_KEY = 'd7dddbf4-2cf0-4f39-9b2a-bb099caae36c';
 const gbifChildCountsCache = new Map<string, { counts: Map<string, number>; ts: number }>();
@@ -545,10 +541,6 @@ function toFullEnvelope(c: CompactPersistedEnvelope): InferredClimateEnvelope {
     centerLat: c.lat,
     centerLon: c.lon,
   };
-}
-
-export function getCachedPlantPhoto(scientificName: string) {
-  return photoCache.get(scientificName);
 }
 
 function titleCase(str: string): string {
@@ -1834,88 +1826,6 @@ export async function searchAllEarthPlants(
     totalResults,
     hasMore: page * perPage < Math.min(totalResults, 10000),
   };
-}
-
-/**
- * Fetches a botanical photograph + fallback URL + Wikipedia link for any curated plant (cached).
- */
-export async function fetchPlantPhoto(
-  scientificName: string,
-  signal?: AbortSignal
-): Promise<{ url?: string; fallbackUrl?: string; attribution?: string; wikipediaUrl?: string }> {
-  const cached = photoCache.get(scientificName);
-  if (cached) return cached;
-
-  const cleanName = scientificName
-    .replace(/\s+subsp\.\s+\S+/i, '')
-    .replace(/\s+spp\.?/i, '')
-    .replace(/×\s*hybrida/i, '')
-    .replace(/×\s*/g, '')
-    .trim();
-
-  let inatMedium: string | undefined;
-  let inatSquare: string | undefined;
-  let attribution: string | undefined;
-  let wikipediaUrl: string | undefined;
-
-  try {
-    const res = await fetch(
-      `https://api.inaturalist.org/v1/taxa?q=${encodeURIComponent(
-        cleanName
-      )}&taxon_id=${PLANTAE_ROOT_TAXON.id}&per_page=5`,
-      { signal }
-    );
-    if (res.ok) {
-      const json = (await res.json()) as { results?: INatTaxonRaw[] };
-      const plantResults = (json.results ?? []).filter(isPlantaeTaxon);
-      const best =
-        plantResults.find(
-          (r) => r.name.toLowerCase() === cleanName.toLowerCase() && r.default_photo?.medium_url
-        ) ??
-        plantResults.find((r) => r.default_photo?.medium_url) ??
-        plantResults[0];
-
-      inatMedium = best?.default_photo?.medium_url;
-      inatSquare = best?.default_photo?.square_url;
-      attribution = best?.default_photo?.attribution;
-      wikipediaUrl = best?.wikipedia_url;
-    }
-  } catch {
-    // ignore abort/network error
-  }
-
-  let wikiThumb: string | undefined;
-  if (!inatMedium || !wikipediaUrl) {
-    try {
-      const wikiRes = await fetch(
-        `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(
-          cleanName.replace(/\s+/g, '_')
-        )}`,
-        { signal }
-      );
-      if (wikiRes.ok) {
-        const wJson = (await wikiRes.json()) as {
-          thumbnail?: { source?: string };
-          content_urls?: { desktop?: { page?: string } };
-        };
-        wikiThumb = wJson.thumbnail?.source;
-        wikipediaUrl = wikipediaUrl ?? wJson.content_urls?.desktop?.page;
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  const out = {
-    url: inatMedium ?? wikiThumb ?? inatSquare,
-    fallbackUrl: wikiThumb ?? inatSquare,
-    attribution,
-    wikipediaUrl,
-  };
-  if (out.url || out.wikipediaUrl) {
-    photoCache.set(scientificName, out);
-  }
-  return out;
 }
 
 function inferOriginRegionFromCoords(lat: number, lon: number): OriginRegion {

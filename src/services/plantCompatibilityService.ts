@@ -1,17 +1,9 @@
 import { KOPPEN_BY_ID } from '../data/koppenZones';
-import { FLORA_CATALOG } from '../data/floraCatalog';
-import { USDA_BY_ID } from '../data/usdaZones';
-import type { ClimateLayerMode, ClimatePointData, KoppenCode } from '../types/climate';
+import type { ClimatePointData, KoppenCode } from '../types/climate';
 import type {
-  EncyclopediaGroup,
-  OriginRegion,
-  PlantCategory,
-  PlantCompatibilityEngine,
   PlantProfile,
   PlantSurvivalAssessment,
-  SunlightRequirement,
   SurvivalVerdict,
-  WaterRequirement,
 } from '../types/plant';
 import {
   GRID_H,
@@ -138,75 +130,6 @@ export function evaluatePlantAtLocation(
     limitingFactors,
     careNotes,
   };
-}
-
-export function findPlantsForLocation(
-  location: ClimatePointData,
-  filters?: {
-    encyclopediaGroup?: EncyclopediaGroup;
-    originRegion?: OriginRegion;
-    category?: PlantCategory;
-    sunlight?: SunlightRequirement;
-    water?: WaterRequirement;
-  }
-): PlantSurvivalAssessment[] {
-  return FLORA_CATALOG.filter((plant) => {
-    if (filters?.encyclopediaGroup && plant.encyclopediaGroup !== filters.encyclopediaGroup) {
-      return false;
-    }
-    if (filters?.originRegion && plant.originRegion !== filters.originRegion) return false;
-    if (filters?.category && plant.category !== filters.category) return false;
-    if (filters?.sunlight && !plant.sunlight.includes(filters.sunlight)) return false;
-    if (filters?.water && plant.water !== filters.water) return false;
-    return true;
-  })
-    .map((plant) => evaluatePlantAtLocation(plant, location))
-    .sort((a, b) => b.score - a.score);
-}
-
-export const globalFloraEngine: PlantCompatibilityEngine = {
-  evaluatePlantAtLocation,
-  findPlantsForLocation,
-};
-
-/**
- * Finds catalog plants that thrive (or adapt well) in a single focused Köppen or USDA zone.
- */
-export function findPlantsForZone(
-  mode: ClimateLayerMode,
-  zoneId: number
-): Array<{ plant: PlantProfile; strength: 'primary' | 'secondary' }> {
-  const results: Array<{ plant: PlantProfile; strength: 'primary' | 'secondary' }> = [];
-
-  if (mode === 'koppen') {
-    const zone = KOPPEN_BY_ID[zoneId];
-    if (!zone) return results;
-    for (const plant of FLORA_CATALOG) {
-      if (plant.preferredKoppenCodes.includes(zone.code)) {
-        results.push({ plant, strength: 'primary' });
-      } else if (plant.tolerableKoppenCodes?.includes(zone.code)) {
-        results.push({ plant, strength: 'secondary' });
-      }
-    }
-  } else {
-    const usda = USDA_BY_ID[zoneId];
-    if (!usda) return results;
-    for (const plant of FLORA_CATALOG) {
-      if (zoneId >= plant.hardiness.minUsdaZoneId && zoneId <= plant.hardiness.maxUsdaZoneId) {
-        results.push({ plant, strength: 'primary' });
-      } else if (
-        zoneId >= plant.hardiness.minUsdaZoneId - 1 &&
-        zoneId <= plant.hardiness.maxUsdaZoneId + 1
-      ) {
-        results.push({ plant, strength: 'secondary' });
-      }
-    }
-  }
-
-  return results.sort((a, b) => {
-    if (a.strength !== b.strength) return a.strength === 'primary' ? -1 : 1;
-    return a.plant.commonName.localeCompare(b.plant.commonName);
-  });
 }
 
 const plantRangeCache = new WeakMap<ClimateAtlasDataset, Map<string, PlantRangeSummary>>();

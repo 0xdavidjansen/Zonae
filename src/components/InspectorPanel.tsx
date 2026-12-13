@@ -44,7 +44,6 @@ interface InspectorPanelProps {
   dataset: ClimateAtlasDataset;
   selectedPlant: PlantProfile | null;
   isSelectedPlantSaved: boolean;
-  isLoadingPhoto: boolean;
   loadingGlobalPlant: GlobalPlantSearchResult | null;
   pinnedLocation: ClimatePointData | null;
   focusedZoneId: number | null;
@@ -81,13 +80,11 @@ function PlantPhotoHero({
   fallbackSrc,
   alt,
   attribution,
-  isLoading = false,
 }: {
   src?: string;
   fallbackSrc?: string;
   alt: string;
   attribution?: string;
-  isLoading?: boolean;
 }) {
   const [failedUrls, setFailedUrls] = useState<Record<string, boolean>>({});
 
@@ -99,12 +96,7 @@ function PlantPhotoHero({
         : undefined;
 
   if (!activeSrc) {
-    if (!isLoading) return null;
-    return (
-      <div className="plant-photo-hero plant-photo-hero--loading" aria-hidden="true">
-        <div className="plant-photo-hero__shimmer" />
-      </div>
-    );
+    return null;
   }
 
   return (
@@ -129,7 +121,6 @@ export function InspectorPanel({
   dataset,
   selectedPlant,
   isSelectedPlantSaved,
-  isLoadingPhoto,
   loadingGlobalPlant,
   pinnedLocation,
   focusedZoneId,
@@ -325,7 +316,6 @@ export function InspectorPanel({
           fallbackSrc={selectedPlant.fallbackImageUrl}
           alt={`${selectedPlant.commonName} (${selectedPlant.scientificName})`}
           attribution={selectedPlant.imageAttribution}
-          isLoading={isLoadingPhoto}
         />
 
         {/* Live Site Verdict if a location is pinned on the map */}
