@@ -215,6 +215,13 @@ export function ZoneLegend({
     e: React.MouseEvent<HTMLImageElement>,
     payload: { src: string; fallbackSrc?: string; commonName: string; scientificName: string }
   ) => {
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      !window.matchMedia('(hover: hover) and (pointer: fine)').matches
+    ) {
+      return;
+    }
     if (hoverTimerRef.current !== null) {
       window.clearTimeout(hoverTimerRef.current);
     }
@@ -536,6 +543,17 @@ export function ZoneLegend({
 
   return (
     <aside className="legend-drawer" aria-label="Global flora encyclopedia and climate zone filters">
+      <button
+        type="button"
+        className="mobile-sheet-grab"
+        onClick={() => {
+          clearThumbPreview();
+          onCollapsedChange(true);
+        }}
+        aria-label="Close drawer and return to map"
+      >
+        <span className="mobile-sheet-grab-pill" aria-hidden="true" />
+      </button>
       {/* Top Drawer Tabs: Flora | Zones */}
       <div className="drawer-top">
         <div className="drawer-tabs" role="tablist" aria-label="Explorer sections">

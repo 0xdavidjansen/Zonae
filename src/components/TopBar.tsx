@@ -1,5 +1,5 @@
 import { useState, useMemo, useRef, useEffect } from 'react';
-import { Search, X, MapPin, Loader2 } from 'lucide-react';
+import { ArrowLeft, Search, X, MapPin, Loader2 } from 'lucide-react';
 import { REFERENCE_CITIES } from '../data/referenceCities';
 import type { ClimateLayerMode, ReferenceCity, TemperatureUnit } from '../types/climate';
 import { parseCoordinateQuery } from '../utils/coordinates';
@@ -61,6 +61,7 @@ export function TopBar({
 }: TopBarProps) {
   const [query, setQuery] = useState('');
   const [isOpen, setIsOpen] = useState(false);
+  const [isMobileSearchOpen, setIsMobileSearchOpen] = useState(false);
   const [remoteState, setRemoteState] = useState<{
     query: string;
     results: ReferenceCity[];
@@ -68,6 +69,7 @@ export function TopBar({
     failed: boolean;
   }>({ query: '', results: [], loading: false, failed: false });
   const searchWrapRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
   const trimmedQuery = query.trim();
   const normalizedQuery = trimmedQuery.toLowerCase();
@@ -144,31 +146,49 @@ export function TopBar({
   }, [cachedRemote, localMatches, normalizedQuery, remoteState]);
 
   useEffect(() => {
-    const handleOutside = (e: MouseEvent) => {
+    const handleOutside = (e: PointerEvent) => {
       if (searchWrapRef.current && !searchWrapRef.current.contains(e.target as Node)) {
         setIsOpen(false);
+        setIsMobileSearchOpen(false);
       }
     };
-    document.addEventListener('mousedown', handleOutside);
-    return () => document.removeEventListener('mousedown', handleOutside);
+    document.addEventListener('pointerdown', handleOutside);
+    return () => document.removeEventListener('pointerdown', handleOutside);
   }, []);
+
+  const closeSearch = () => {
+    setIsOpen(false);
+    setIsMobileSearchOpen(false);
+    searchInputRef.current?.blur();
+  };
+
+  const openMobileSearch = () => {
+    setIsMobileSearchOpen(true);
+    setIsOpen(true);
+    window.requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+    });
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (coordCandidate) {
       onSelectCoordinate(coordCandidate.lat, coordCandidate.lon);
-      setIsOpen(false);
+      closeSearch();
       return;
     }
     if (matches.length > 0) {
       onSelectCity(matches[0]);
       setQuery(matches[0].name);
-      setIsOpen(false);
+      closeSearch();
     }
   };
 
   return (
-    <header className="topbar" role="banner">
+    <header
+      className={`topbar ${isMobileSearchOpen ? 'is-mobile-search-open' : ''}`}
+      role="banner"
+    >
       <div className="topbar__brand">
         <div className="brand-emblem" aria-hidden="true">
           <ZonaeLogo size={38} />
@@ -187,7 +207,8 @@ export function TopBar({
           onClick={() => onLayerModeChange('koppen')}
           aria-pressed={layerMode === 'koppen'}
         >
-          <span className="layer-pill__label">Köppen-Geiger</span>
+          <span className="layer-pill__label layer-pill__label--full">Köppen-Geiger</span>
+          <span className="layer-pill__label layer-pill__label--short">Köppen</span>
           <span className="layer-pill__meta">31 zones</span>
         </button>
         <button
@@ -197,21 +218,41 @@ export function TopBar({
           onClick={() => onLayerModeChange('usda')}
           aria-pressed={layerMode === 'usda'}
         >
-          <span className="layer-pill__label">USDA Hardiness</span>
+          <span className="layer-pill__label layer-pill__label--full">USDA Hardiness</span>
+          <span className="layer-pill__label layer-pill__label--short">USDA</span>
           <span className="layer-pill__meta">1a–13b</span>
         </button>
       </nav>
 
       {/* Search & Unit Controls */}
       <div className="topbar__actions">
+        <button
+          type="button"
+          className="mobile-search-trigger"
+          onClick={openMobileSearch}
+          aria-label="Search city or coordinates"
+          title="Search city or coordinates"
+        >
+          <Search size={16} />
+        </button>
+
         <div ref={searchWrapRef} className="search-box">
           <form onSubmit={handleSubmit} className="search-form">
+            <button
+              type="button"
+              className="mobile-search-back"
+              onClick={closeSearch}
+              aria-label="Close search"
+            >
+              <ArrowLeft size={16} />
+            </button>
             {isRemoteLoading ? (
               <Loader2 size={15} className="search-icon loader-spin" aria-hidden="true" />
             ) : (
               <Search size={15} className="search-icon" aria-hidden="true" />
             )}
             <input
+              ref={searchInputRef}
               id="location-search-input"
               type="text"
               className="search-input"
@@ -219,7 +260,7 @@ export function TopBar({
               value={query}
               onFocus={() => setIsOpen(true)}
               onKeyDown={(e) => {
-                if (e.key === 'Escape') setIsOpen(false);
+                if (e.key === 'Escape') closeSearch();
               }}
               onChange={(e) => {
                 setQuery(e.target.value);
@@ -251,7 +292,7 @@ export function TopBar({
                   className="search-item search-item--coord"
                   onClick={() => {
                     onSelectCoordinate(coordCandidate.lat, coordCandidate.lon);
-                    setIsOpen(false);
+                    closeSearch();
                   }}
                 >
                   <MapPin size={14} />
@@ -277,7 +318,7 @@ export function TopBar({
                     onClick={() => {
                       onSelectCity(city);
                       setQuery(city.name);
-                      setIsOpen(false);
+                      closeSearch();
                     }}
                   >
                     <div className="search-item__main">

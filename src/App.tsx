@@ -1,6 +1,7 @@
 import { useEffect, useState, useMemo, useCallback, useRef } from 'react';
-import { Compass } from 'lucide-react';
+import { Compass, Info, Layers, MapPin, Sprout } from 'lucide-react';
 import { KOPPEN_ZONES } from './data/koppenZones';
+import { isMobileViewport, useIsMobile } from './hooks/useIsMobile';
 import {
   getClimateAt,
   loadClimateAtlasDataset,
@@ -29,6 +30,8 @@ import { ZoneLegend, type FloraScope, type LeftDrawerTab } from './components/Zo
 import { InspectorPanel } from './components/InspectorPanel';
 
 export function App() {
+  const isMobile = useIsMobile();
+
   const [dataset, setDataset] = useState<ClimateAtlasDataset | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -36,7 +39,9 @@ export function App() {
   const [floraScope, setFloraScope] = useState<FloraScope>('earth');
   const [selectedTaxon, setSelectedTaxon] = useState<BotanicalTaxonNode>(PLANTAE_ROOT_TAXON);
   const [browsingTaxonKey, setBrowsingTaxonKey] = useState<string | null>(null);
-  const [isDrawerCollapsed, setIsDrawerCollapsed] = useState(false);
+  const [isDrawerCollapsed, setIsDrawerCollapsed] = useState(() => isMobileViewport());
+  const [isMobileInspectorOpen, setIsMobileInspectorOpen] = useState(false);
+  const [isMobileInspectorExpanded, setIsMobileInspectorExpanded] = useState(false);
   const [layerMode, setLayerMode] = useState<ClimateLayerMode>('koppen');
   const [tempUnit, setTempUnit] = useState<TemperatureUnit>('C');
 
@@ -158,12 +163,20 @@ export function App() {
     [activeLocationFilter, clearPlantSelection]
   );
 
-  const handleSelectSavedPlant = useCallback((plant: PlantProfile) => {
-    hydrateAbortRef.current?.abort();
-    setLoadingGlobalPlant(null);
-    setSelectedPlant(plant);
-    setLegendHoveredZoneId(null);
-  }, []);
+  const handleSelectSavedPlant = useCallback(
+    (plant: PlantProfile) => {
+      hydrateAbortRef.current?.abort();
+      setLoadingGlobalPlant(null);
+      setSelectedPlant(plant);
+      setLegendHoveredZoneId(null);
+      if (isMobile) {
+        setIsDrawerCollapsed(true);
+        setIsMobileInspectorOpen(true);
+        setIsMobileInspectorExpanded(false);
+      }
+    },
+    [isMobile]
+  );
 
   const handleSelectGlobalPlant = useCallback(
     (item: GlobalPlantSearchResult) => {
@@ -185,6 +198,11 @@ export function App() {
 
       setLoadingGlobalPlant(item);
       setLegendHoveredZoneId(null);
+      if (isMobile) {
+        setIsDrawerCollapsed(true);
+        setIsMobileInspectorOpen(true);
+        setIsMobileInspectorExpanded(false);
+      }
 
       hydrateGlobalPlant(item, dataset, ctrl.signal)
         .then((profile) => {
@@ -197,17 +215,23 @@ export function App() {
           setLoadingGlobalPlant(null);
         });
     },
-    [clearPlantSelection, dataset, handleSelectSavedPlant, savedPlants, selectedPlant?.id]
+    [clearPlantSelection, dataset, handleSelectSavedPlant, isMobile, savedPlants, selectedPlant?.id]
   );
 
-  const handleLocatePlantOrigin = useCallback((plant: PlantProfile) => {
-    setFlyToTarget((prev) => ({
-      lat: plant.nativeCenter.lat,
-      lon: plant.nativeCenter.lon,
-      zoomLevel: plant.nativeCenter.zoomLevel ?? 4.2,
-      seq: (prev?.seq ?? 0) + 1,
-    }));
-  }, []);
+  const handleLocatePlantOrigin = useCallback(
+    (plant: PlantProfile) => {
+      setFlyToTarget((prev) => ({
+        lat: plant.nativeCenter.lat,
+        lon: plant.nativeCenter.lon,
+        zoomLevel: plant.nativeCenter.zoomLevel ?? 4.2,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+      if (isMobile) {
+        setIsMobileInspectorOpen(false);
+      }
+    },
+    [isMobile]
+  );
 
   // Multi-select zone toggle: click to add/remove individual zones
   const handleToggleZone = useCallback(
@@ -270,9 +294,17 @@ export function App() {
     [activeLocationFilter]
   );
 
-  const handleSelectLocation = useCallback((point: ClimatePointData) => {
-    setPinnedLocation(point);
-  }, []);
+  const handleSelectLocation = useCallback(
+    (point: ClimatePointData) => {
+      setPinnedLocation(point);
+      if (isMobile) {
+        setIsDrawerCollapsed(true);
+        setIsMobileInspectorOpen(true);
+        setIsMobileInspectorExpanded(false);
+      }
+    },
+    [isMobile]
+  );
 
   const handleSelectCity = useCallback(
     (city: ReferenceCity) => {
@@ -294,8 +326,13 @@ export function App() {
         zoomLevel: 4.5,
         seq: (prev?.seq ?? 0) + 1,
       }));
+      if (isMobile) {
+        setIsDrawerCollapsed(true);
+        setIsMobileInspectorOpen(true);
+        setIsMobileInspectorExpanded(false);
+      }
     },
-    [dataset]
+    [dataset, isMobile]
   );
 
   const handleSelectCoordinate = useCallback(
@@ -314,8 +351,13 @@ export function App() {
         zoomLevel: 4.8,
         seq: (prev?.seq ?? 0) + 1,
       }));
+      if (isMobile) {
+        setIsDrawerCollapsed(true);
+        setIsMobileInspectorOpen(true);
+        setIsMobileInspectorExpanded(false);
+      }
     },
-    [dataset]
+    [dataset, isMobile]
   );
 
   const handleHighlightZoneGlobally = useCallback(
@@ -327,8 +369,11 @@ export function App() {
       setIsDrawerCollapsed(false);
       setLegendHoveredZoneId(null);
       setSelectedZoneIds([zoneId]);
+      if (isMobile) {
+        setIsMobileInspectorOpen(false);
+      }
     },
-    [clearPlantSelection]
+    [clearPlantSelection, isMobile]
   );
 
   const handleFilterPlantsForLocation = useCallback(
@@ -346,8 +391,11 @@ export function App() {
         usdaId: location.usda.id,
       });
       setSelectedZoneIds([layerMode === 'koppen' ? location.koppen.id : location.usda.id]);
+      if (isMobile) {
+        setIsMobileInspectorOpen(false);
+      }
     },
-    [clearPlantSelection, layerMode]
+    [clearPlantSelection, isMobile, layerMode]
   );
 
   const handleBrowsePlantsInZone = useCallback(
@@ -360,8 +408,11 @@ export function App() {
       setIsDrawerCollapsed(false);
       setLegendHoveredZoneId(null);
       setSelectedZoneIds([zoneId]);
+      if (isMobile) {
+        setIsMobileInspectorOpen(false);
+      }
     },
-    [clearPlantSelection]
+    [clearPlantSelection, isMobile]
   );
 
   const handleBrowseTaxonRelatives = useCallback(
@@ -375,6 +426,9 @@ export function App() {
           setLeftTab('plants');
           setFloraScope('earth');
           setIsDrawerCollapsed(false);
+          if (isMobile) {
+            setIsMobileInspectorOpen(false);
+          }
         })
         .catch(() => {
           // non-fatal
@@ -383,8 +437,38 @@ export function App() {
           setBrowsingTaxonKey((curr) => (curr === key ? null : curr));
         });
     },
-    []
+    [isMobile]
   );
+
+  const handleOpenSightingDetail = useCallback(() => {
+    if (isMobile) {
+      setIsDrawerCollapsed(true);
+      setIsMobileInspectorOpen(false);
+    }
+  }, [isMobile]);
+
+  const handleMobileDockTab = useCallback(
+    (tab: LeftDrawerTab) => {
+      if (!isDrawerCollapsed && leftTab === tab) {
+        setIsDrawerCollapsed(true);
+        return;
+      }
+      setLeftTab(tab);
+      setIsDrawerCollapsed(false);
+      setIsMobileInspectorOpen(false);
+    },
+    [isDrawerCollapsed, leftTab]
+  );
+
+  const handleMobileDockDetails = useCallback(() => {
+    if (isMobileInspectorOpen) {
+      setIsMobileInspectorOpen(false);
+      return;
+    }
+    setIsDrawerCollapsed(true);
+    setIsMobileInspectorOpen(true);
+    setIsMobileInspectorExpanded(false);
+  }, [isMobileInspectorOpen]);
 
   const highlightedZoneIds = useMemo<Set<number> | null>(() => {
     if (selectedPlant && selectedPlant.preferredKoppenCodes.length > 0) return null;
@@ -401,6 +485,18 @@ export function App() {
     !selectedPlant && !loadingGlobalPlant && !pinnedLocation && selectedZoneIds.length === 1
       ? selectedZoneIds[0]
       : null;
+
+  const hasZoneFilter = selectedZoneIds.length > 0 || activeLocationFilter !== null;
+  const hasMobileDetails = Boolean(
+    selectedPlant || loadingGlobalPlant || pinnedLocation || focusedZoneId !== null
+  );
+  const showInspector = !isMobile || isMobileInspectorOpen;
+  const mobileDetailsLabel =
+    selectedPlant || loadingGlobalPlant
+      ? 'Plant'
+      : pinnedLocation
+        ? 'Location'
+        : 'Zone';
 
   return (
     <div className="atlas-shell">
@@ -444,7 +540,16 @@ export function App() {
               onClearLocationFilter={handleClearFilter}
               onLocatePlantOrigin={handleLocatePlantOrigin}
               onHoverZoneChange={setMapHoveredZoneId}
+              onOpenSightingDetail={handleOpenSightingDetail}
             />
+
+            {isMobile && !isDrawerCollapsed && (
+              <div
+                className="mobile-sheet-backdrop"
+                onClick={() => setIsDrawerCollapsed(true)}
+                aria-hidden="true"
+              />
+            )}
 
             <ZoneLegend
               dataset={dataset}
@@ -481,28 +586,91 @@ export function App() {
               onClearFilter={handleClearFilter}
             />
 
-            <InspectorPanel
-              dataset={dataset}
-              selectedPlant={selectedPlant}
-              isSelectedPlantSaved={Boolean(selectedPlant && savedPlantIdSet.has(selectedPlant.id))}
-              loadingGlobalPlant={loadingGlobalPlant}
-              pinnedLocation={pinnedLocation}
-              focusedZoneId={focusedZoneId}
-              activeLocationFilter={activeLocationFilter}
-              browsingTaxonKey={browsingTaxonKey}
-              layerMode={layerMode}
-              tempUnit={tempUnit}
-              coverage={dataset.coverage}
-              onToggleSavePlant={handleToggleSaveProfile}
-              onClearPlant={clearPlantSelection}
-              onLocatePlantOrigin={handleLocatePlantOrigin}
-              onCloseLocation={() => setPinnedLocation(null)}
-              onHighlightZoneGlobally={handleHighlightZoneGlobally}
-              onFilterPlantsForLocation={handleFilterPlantsForLocation}
-              onBrowsePlantsInZone={handleBrowsePlantsInZone}
-              onBrowseTaxonRelatives={handleBrowseTaxonRelatives}
-              onClearZoneFocus={handleClearFilter}
-            />
+            {showInspector && (
+              <InspectorPanel
+                dataset={dataset}
+                selectedPlant={selectedPlant}
+                isSelectedPlantSaved={Boolean(
+                  selectedPlant && savedPlantIdSet.has(selectedPlant.id)
+                )}
+                loadingGlobalPlant={loadingGlobalPlant}
+                pinnedLocation={pinnedLocation}
+                focusedZoneId={focusedZoneId}
+                activeLocationFilter={activeLocationFilter}
+                browsingTaxonKey={browsingTaxonKey}
+                layerMode={layerMode}
+                tempUnit={tempUnit}
+                coverage={dataset.coverage}
+                isMobileExpanded={isMobileInspectorExpanded}
+                onToggleMobileExpanded={() => setIsMobileInspectorExpanded((v) => !v)}
+                onMinimizeMobile={() => setIsMobileInspectorOpen(false)}
+                onToggleSavePlant={handleToggleSaveProfile}
+                onClearPlant={clearPlantSelection}
+                onLocatePlantOrigin={handleLocatePlantOrigin}
+                onCloseLocation={() => setPinnedLocation(null)}
+                onHighlightZoneGlobally={handleHighlightZoneGlobally}
+                onFilterPlantsForLocation={handleFilterPlantsForLocation}
+                onBrowsePlantsInZone={handleBrowsePlantsInZone}
+                onBrowseTaxonRelatives={handleBrowseTaxonRelatives}
+                onClearZoneFocus={handleClearFilter}
+              />
+            )}
+
+            {/* Mobile-only Bottom Navigation Dock */}
+            {isMobile && (
+              <nav className="mobile-bottom-dock" aria-label="Mobile atlas navigation">
+                <button
+                  type="button"
+                  id="mobile-dock-flora"
+                  className={`mobile-dock-btn ${
+                    !isDrawerCollapsed && leftTab === 'plants' ? 'is-active' : ''
+                  }`}
+                  onClick={() => handleMobileDockTab('plants')}
+                  aria-pressed={!isDrawerCollapsed && leftTab === 'plants'}
+                >
+                  <Sprout size={16} />
+                  <span>Flora</span>
+                  {selectedPlant && <span className="mobile-dock-dot" aria-hidden="true" />}
+                </button>
+                <button
+                  type="button"
+                  id="mobile-dock-zones"
+                  className={`mobile-dock-btn ${
+                    !isDrawerCollapsed && leftTab === 'zones' ? 'is-active' : ''
+                  }`}
+                  onClick={() => handleMobileDockTab('zones')}
+                  aria-pressed={!isDrawerCollapsed && leftTab === 'zones'}
+                >
+                  <Layers size={16} />
+                  <span>Zones</span>
+                  {hasZoneFilter && (
+                    <span className="mobile-dock-badge">
+                      {activeLocationFilter ? '2' : selectedZoneIds.length}
+                    </span>
+                  )}
+                </button>
+                {hasMobileDetails && (
+                  <button
+                    type="button"
+                    id="mobile-dock-details"
+                    className={`mobile-dock-btn mobile-dock-btn--details ${
+                      isMobileInspectorOpen ? 'is-active' : ''
+                    }`}
+                    onClick={handleMobileDockDetails}
+                    aria-pressed={isMobileInspectorOpen}
+                  >
+                    {selectedPlant || loadingGlobalPlant ? (
+                      <Sprout size={15} />
+                    ) : pinnedLocation ? (
+                      <MapPin size={15} />
+                    ) : (
+                      <Info size={15} />
+                    )}
+                    <span>{mobileDetailsLabel}</span>
+                  </button>
+                )}
+              </nav>
+            )}
           </>
         )}
       </main>

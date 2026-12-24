@@ -19,6 +19,9 @@ import {
   Globe2,
   Heart,
   GitBranch,
+  ChevronDown,
+  ChevronUp,
+  Map as MapIcon,
 } from 'lucide-react';
 import { KOPPEN_BY_CODE, KOPPEN_BY_ID, KOPPEN_GROUPS } from '../data/koppenZones';
 import { ENCYCLOPEDIA_GROUPS } from '../data/floraCatalog';
@@ -52,6 +55,9 @@ interface InspectorPanelProps {
   layerMode: ClimateLayerMode;
   tempUnit: TemperatureUnit;
   coverage: CoverageStats;
+  isMobileExpanded?: boolean;
+  onToggleMobileExpanded?: () => void;
+  onMinimizeMobile?: () => void;
   onToggleSavePlant: (plant: PlantProfile) => void;
   onClearPlant: () => void;
   onLocatePlantOrigin: (plant: PlantProfile) => void;
@@ -61,6 +67,44 @@ interface InspectorPanelProps {
   onBrowsePlantsInZone: (mode: ClimateLayerMode, zoneId: number) => void;
   onBrowseTaxonRelatives: (scientificName: string, rank: 'family' | 'genus') => void;
   onClearZoneFocus: () => void;
+}
+
+function MobileSheetBar({
+  isExpanded,
+  onToggleExpanded,
+  onMinimize,
+}: {
+  isExpanded?: boolean;
+  onToggleExpanded?: () => void;
+  onMinimize?: () => void;
+}) {
+  return (
+    <div className="mobile-sheet-bar">
+      <button
+        type="button"
+        className="mobile-sheet-bar__pill-btn"
+        onClick={onToggleExpanded}
+        aria-label={isExpanded ? 'Switch to half sheet height' : 'Expand details sheet'}
+      >
+        <span className="mobile-sheet-grab-pill" aria-hidden="true" />
+        <span className="mobile-sheet-bar__label">
+          {isExpanded ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
+          <span>{isExpanded ? 'Half view' : 'Expand'}</span>
+        </span>
+      </button>
+      {onMinimize && (
+        <button
+          type="button"
+          className="mobile-sheet-bar__map-btn"
+          onClick={onMinimize}
+          aria-label="Hide details and view map"
+        >
+          <MapIcon size={12} />
+          <span>Map</span>
+        </button>
+      )}
+    </div>
+  );
 }
 
 const SUN_LABELS = {
@@ -129,6 +173,9 @@ export function InspectorPanel({
   layerMode,
   tempUnit,
   coverage,
+  isMobileExpanded = false,
+  onToggleMobileExpanded,
+  onMinimizeMobile,
   onToggleSavePlant,
   onClearPlant,
   onLocatePlantOrigin,
@@ -139,6 +186,7 @@ export function InspectorPanel({
   onBrowseTaxonRelatives,
   onClearZoneFocus,
 }: InspectorPanelProps) {
+  const panelClassName = `inspector-panel ${isMobileExpanded ? 'is-mobile-expanded' : ''}`;
 
   // =========================================================================
   // Mode 0: Hydrating a Live Plant from GBIF + iNaturalist + Wikipedia
@@ -146,10 +194,15 @@ export function InspectorPanel({
   if (loadingGlobalPlant) {
     return (
       <aside
-        className="inspector-panel"
+        className={panelClassName}
         id="plant-inspector-loading"
         aria-label={`Loading ${loadingGlobalPlant.commonName}`}
       >
+        <MobileSheetBar
+          isExpanded={isMobileExpanded}
+          onToggleExpanded={onToggleMobileExpanded}
+          onMinimize={onMinimizeMobile}
+        />
         <div className="inspector-header">
           <div className="inspector-header__title-wrap">
             <div className="inspector-eyebrow">
@@ -210,10 +263,15 @@ export function InspectorPanel({
 
     return (
       <aside
-        className="inspector-panel"
+        className={panelClassName}
         id="plant-inspector"
         aria-label={`${selectedPlant.commonName} encyclopedia profile`}
       >
+        <MobileSheetBar
+          isExpanded={isMobileExpanded}
+          onToggleExpanded={onToggleMobileExpanded}
+          onMinimize={onMinimizeMobile}
+        />
         <div className="inspector-header">
           <div className="inspector-header__title-wrap">
             <div className="inspector-eyebrow">
@@ -615,10 +673,15 @@ export function InspectorPanel({
 
     return (
       <aside
-        className="inspector-panel"
+        className={panelClassName}
         id="location-inspector"
         aria-label="Selected location climate details and matching flora"
       >
+        <MobileSheetBar
+          isExpanded={isMobileExpanded}
+          onToggleExpanded={onToggleMobileExpanded}
+          onMinimize={onMinimizeMobile}
+        />
         <div className="inspector-header">
           <div className="inspector-header__title-wrap">
             <div className="inspector-eyebrow">
@@ -798,7 +861,12 @@ export function InspectorPanel({
       const group = KOPPEN_GROUPS[zone.group];
 
       return (
-        <aside className="inspector-panel" id="zone-inspector" aria-label="Climate zone monograph">
+        <aside className={panelClassName} id="zone-inspector" aria-label="Climate zone monograph">
+          <MobileSheetBar
+            isExpanded={isMobileExpanded}
+            onToggleExpanded={onToggleMobileExpanded}
+            onMinimize={onMinimizeMobile}
+          />
           <div className="inspector-header">
             <div className="inspector-header__title-wrap">
               <div className="inspector-eyebrow">
@@ -882,7 +950,12 @@ export function InspectorPanel({
     const pct = coverage.usda[String(usda.id)] ?? 0;
 
     return (
-      <aside className="inspector-panel" id="zone-inspector" aria-label="USDA hardiness zone monograph">
+      <aside className={panelClassName} id="zone-inspector" aria-label="USDA hardiness zone monograph">
+        <MobileSheetBar
+          isExpanded={isMobileExpanded}
+          onToggleExpanded={onToggleMobileExpanded}
+          onMinimize={onMinimizeMobile}
+        />
         <div className="inspector-header">
           <div className="inspector-header__title-wrap">
             <div className="inspector-eyebrow">

@@ -77,6 +77,7 @@ input {
   position: relative;
   width: 100vw;
   height: 100vh;
+  height: 100dvh;
   overflow: hidden;
 }
 
@@ -98,6 +99,7 @@ input {
   width: 100%;
   height: 100%;
   cursor: grab;
+  touch-action: none;
 }
 
 .map-canvas.is-land {
@@ -3515,6 +3517,31 @@ input {
 }
 
 /* ==========================================================================
+   Mobile-Only Elements (Strictly Hidden on Desktop > 768px)
+   ========================================================================== */
+
+.layer-pill__label--short,
+.mobile-search-trigger,
+.mobile-search-back,
+.mobile-sheet-grab,
+.mobile-sheet-bar,
+.mobile-sheet-backdrop,
+.mobile-bottom-dock {
+  display: none;
+}
+
+@keyframes mobileSheetUp {
+  from {
+    opacity: 0;
+    transform: translateY(18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* ==========================================================================
    Responsive Adjustments
    ========================================================================== */
 
@@ -3568,23 +3595,474 @@ input {
   }
 }
 
-@media (max-width: 640px) {
+@media (max-width: 768px) {
+  /* 1. Compact Single-Row Mobile TopBar + Expandable Full-Width Search */
+  .topbar {
+    top: max(8px, env(safe-area-inset-top));
+    left: 10px;
+    right: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: nowrap;
+    gap: 6px;
+    min-height: 48px;
+    padding: 5px 8px;
+    border-radius: 14px;
+    z-index: 36;
+  }
+
+  .topbar__brand {
+    gap: 6px;
+  }
+
+  .brand-emblem {
+    width: 28px;
+    height: 28px;
+  }
+
+  .brand-emblem svg {
+    width: 28px;
+    height: 28px;
+  }
+
+  .brand-title {
+    font-size: 1.04rem;
+    transform: translateY(0.5px);
+  }
+
+  .layer-switcher {
+    padding: 2px;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  .layer-pill {
+    padding: 6px 10px;
+    font-size: 0.77rem;
+    gap: 0;
+  }
+
+  .layer-pill__label--full,
   .layer-pill__meta {
     display: none;
   }
 
+  .layer-pill__label--short {
+    display: inline;
+  }
+
+  .topbar__actions {
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .mobile-search-trigger {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-pill);
+    background: var(--surface-paper-solid);
+    color: var(--ink-primary);
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .mobile-search-trigger:active {
+    background: var(--surface-hover);
+  }
+
   .search-box {
-    width: 145px;
+    display: none;
+  }
+
+  .unit-toggle {
+    padding: 2px;
+  }
+
+  .unit-btn {
+    padding: 5px 7px;
+    font-size: 0.72rem;
+  }
+
+  /* Full-width Search Mode on Mobile */
+  .topbar.is-mobile-search-open .topbar__brand,
+  .topbar.is-mobile-search-open .layer-switcher,
+  .topbar.is-mobile-search-open .mobile-search-trigger,
+  .topbar.is-mobile-search-open .unit-toggle {
+    display: none;
+  }
+
+  .topbar.is-mobile-search-open .topbar__actions {
+    width: 100%;
+    flex: 1;
+  }
+
+  .topbar.is-mobile-search-open .search-box {
+    display: block;
+    width: 100%;
+  }
+
+  .topbar.is-mobile-search-open .mobile-search-back {
+    position: absolute;
+    left: 6px;
+    z-index: 2;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--ink-secondary);
+    cursor: pointer;
+  }
+
+  .topbar.is-mobile-search-open .search-icon {
+    display: none;
+  }
+
+  .topbar.is-mobile-search-open .search-input {
+    height: 38px;
+    padding: 0 34px 0 38px;
+    font-size: 16px;
+  }
+
+  .topbar.is-mobile-search-open .search-dropdown {
+    position: fixed;
+    top: calc(max(8px, env(safe-area-inset-top)) + 56px);
+    left: 10px;
+    right: 10px;
+    width: auto;
+    max-height: 55dvh;
+  }
+
+  .search-item {
+    padding: 10px 12px;
+  }
+
+  /* 2. Compact Floating Suitability / Climate Twin Strip */
+  .suitability-banner {
+    top: calc(max(8px, env(safe-area-inset-top)) + 56px);
+    left: 10px;
+    right: 10px;
+    transform: none;
+    max-width: none;
+    width: auto;
+    justify-content: flex-start;
+    padding: 6px 8px;
+    gap: 6px;
+    border-radius: 13px;
+    font-size: 0.73rem;
+    z-index: 25;
+  }
+
+  .suitability-banner__title {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .suitability-clear-btn {
+    padding: 5px 9px;
+    font-size: 0.7rem;
+  }
+
+  .expanded-country-chips {
+    width: 100%;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+
+  .expanded-country-chips::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* 3. Right-Edge Vertical Map Controls (Clear of Bottom Dock & Sheets) */
+  .map-controls {
+    left: auto;
+    right: 10px;
+    bottom: calc(74px + env(safe-area-inset-bottom));
+    transform: none;
+    flex-direction: column;
+    gap: 6px;
+    z-index: 24;
+  }
+
+  .map-control-group {
+    flex-direction: column;
+    border-radius: 14px;
+  }
+
+  .map-ctrl-btn {
+    width: 38px;
+    height: 36px;
+    border-right: none;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .map-ctrl-btn:last-child {
+    border-bottom: none;
+  }
+
+  /* 4. Mobile Bottom Navigation Dock */
+  .mobile-bottom-dock {
+    display: flex;
+    position: fixed;
+    left: 50%;
+    bottom: calc(10px + env(safe-area-inset-bottom));
+    transform: translateX(-50%);
+    z-index: 30;
+    align-items: center;
+    gap: 4px;
+    padding: 5px;
+    background: var(--surface-paper);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-pill);
+    box-shadow: var(--shadow-lg);
+    max-width: calc(100vw - 20px);
+  }
+
+  .mobile-dock-btn {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 40px;
+    padding: 0 15px;
+    border: none;
+    border-radius: var(--radius-pill);
+    background: transparent;
+    color: var(--ink-secondary);
+    font-size: 0.8rem;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  .mobile-dock-btn.is-active {
+    background: var(--accent-moss);
+    color: #fcfaf5;
+  }
+
+  .mobile-dock-btn--details {
+    background: var(--surface-active);
+    color: var(--accent-moss-strong);
+  }
+
+  .mobile-dock-btn--details.is-active {
+    background: var(--accent-moss);
+    color: #fcfaf5;
+  }
+
+  .mobile-dock-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent-terracotta);
+  }
+
+  .mobile-dock-btn.is-active .mobile-dock-dot {
+    background: #fcfaf5;
+  }
+
+  .mobile-dock-badge {
+    font-family: var(--font-mono);
+    font-size: 0.67rem;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: var(--radius-pill);
+    background: var(--accent-moss-soft);
+    color: var(--accent-moss-strong);
+  }
+
+  .mobile-dock-btn.is-active .mobile-dock-badge {
+    background: rgba(252, 250, 245, 0.22);
+    color: #fcfaf5;
+  }
+
+  /* 5. Mutually Exclusive Mobile Bottom Sheets (Explorer & Inspector) */
+  .legend-reopen-btn {
+    display: none;
+  }
+
+  .mobile-sheet-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 31;
+    background: rgba(20, 34, 28, 0.24);
+    backdrop-filter: blur(1.5px);
+    -webkit-backdrop-filter: blur(1.5px);
+  }
+
+  .mobile-sheet-grab {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    padding: 10px 0 4px;
+    border: none;
+    background: transparent;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .mobile-sheet-grab-pill {
+    display: block;
+    width: 38px;
+    height: 4px;
+    border-radius: var(--radius-pill);
+    background: rgba(34, 54, 46, 0.24);
   }
 
   .legend-drawer {
-    width: calc(100vw - 28px);
-    max-height: 50vh;
-    bottom: auto;
+    position: fixed;
+    top: auto;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: 100%;
+    height: 76dvh;
+    max-height: calc(100dvh - 72px);
+    z-index: 35;
+    background: var(--surface-paper-solid);
+    border-radius: 20px 20px 0 0;
+    border-left: none;
+    border-right: none;
+    border-bottom: none;
+    padding-bottom: env(safe-area-inset-bottom);
+    box-shadow: 0 -10px 34px rgba(20, 36, 29, 0.18);
+    animation: mobileSheetUp 210ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .legend-drawer .drawer-top {
+    padding: 4px 12px 10px;
+  }
+
+  .legend-drawer .flora-search-input {
+    font-size: 16px;
+    height: 38px;
+  }
+
+  .inspector-panel {
+    position: fixed;
+    top: auto;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: 100%;
+    max-height: 50dvh;
+    z-index: 35;
+    background: var(--surface-paper-solid);
+    border-radius: 20px 20px 0 0;
+    border-left: none;
+    border-right: none;
+    border-bottom: none;
+    padding: 0 16px calc(22px + env(safe-area-inset-bottom));
+    gap: 12px;
+    box-shadow: 0 -10px 34px rgba(20, 36, 29, 0.18);
+    animation: mobileSheetUp 210ms cubic-bezier(0.2, 0.8, 0.2, 1);
+    transition: max-height 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .inspector-panel.is-mobile-expanded {
+    max-height: 86dvh;
+  }
+
+  .mobile-sheet-bar {
+    position: sticky;
+    top: 0;
+    z-index: 6;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 0 -16px;
+    padding: 8px 16px 7px;
+    background: var(--surface-paper-solid);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .mobile-sheet-bar__pill-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 6px 4px 0;
+    border: none;
+    background: transparent;
+    color: var(--ink-secondary);
+    font-size: 0.74rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .mobile-sheet-bar__label {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+
+  .mobile-sheet-bar__map-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 10px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-pill);
+    background: var(--surface-paper-solid);
+    color: var(--ink-primary);
+    font-size: 0.72rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .plant-photo-hero__img {
+    max-height: 170px;
+  }
+
+  /* 6. Wild Sighting Popover Cleanly Positioned Above Bottom Dock */
+  .sighting-popover {
+    left: 10px;
+    right: 10px;
+    bottom: calc(68px + env(safe-area-inset-bottom));
+    transform: none;
+    width: auto;
+    z-index: 34;
+    border-radius: 16px;
   }
 
   .sighting-popover__thumb-link {
-    width: 62px;
-    height: 62px;
+    width: 64px;
+    height: 64px;
+  }
+}
+
+@media (max-width: 375px) {
+  .brand-copy {
+    display: none;
+  }
+
+  .mobile-dock-btn {
+    padding: 0 12px;
+    font-size: 0.76rem;
+  }
+}
+
+@media (hover: none) and (pointer: coarse) {
+  .map-tooltip {
+    display: none;
   }
 }

@@ -81,6 +81,7 @@ interface WorldClimateMapProps {
   onClearLocationFilter: () => void;
   onLocatePlantOrigin: (plant: PlantProfile) => void;
   onHoverZoneChange?: (zoneId: number | null) => void;
+  onOpenSightingDetail?: () => void;
 }
 
 interface HoverTooltipState {
@@ -161,6 +162,22 @@ interface DetailRasterState {
 const DETAIL_ZOOM_THRESHOLD = 1.25;
 const MAX_DETAIL_PIXELS = 950_000;
 const MAX_WORKER_CUSTOM_GRIDS = 8;
+
+function isCoarsePointer(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(pointer: coarse)').matches
+  );
+}
+
+function supportsFineHover(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(hover: hover) and (pointer: fine)').matches
+  );
+}
 
 function formatCompactSightingCount(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
@@ -250,6 +267,7 @@ export function WorldClimateMap({
   onClearLocationFilter,
   onLocatePlantOrigin,
   onHoverZoneChange,
+  onOpenSightingDetail,
 }: WorldClimateMapProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -445,6 +463,7 @@ export function WorldClimateMap({
 
   const handleSelectSightingDot = useCallback(
     (dot: ProjectedSightingDot) => {
+      onOpenSightingDetail?.();
       sightingAbortRef.current?.abort();
       sightingAbortRef.current = null;
 
@@ -489,7 +508,7 @@ export function WorldClimateMap({
           );
         });
     },
-    [activePlantId]
+    [activePlantId, onOpenSightingDetail]
   );
 
   const handleToggleCountryCluster = useCallback(
@@ -1370,10 +1389,11 @@ export function WorldClimateMap({
       canvas.style.width = `${width}px`;
       canvas.style.height = `${height}px`;
 
-      const topPad = 76;
-      const bottomPad = 56;
-      const leftPad = width >= 1024 ? 326 : 20;
-      const rightPad = 24;
+      const isCompact = width <= 768;
+      const topPad = isCompact ? 64 : 76;
+      const bottomPad = isCompact ? 74 : 56;
+      const leftPad = width >= 1024 ? 326 : isCompact ? 10 : 20;
+      const rightPad = isCompact ? 10 : 24;
       const availW = Math.max(240, width - leftPad - rightPad);
       const availH = Math.max(220, height - topPad - bottomPad);
       const baseScale = Math.min(availW / BASE_MAP_W, availH / BASE_MAP_H);
@@ -1441,7 +1461,8 @@ export function WorldClimateMap({
     const mapScreenY = offsetY + pt[1] * baseScale;
 
     const tx = width / 2 - mapScreenX * targetK;
-    const ty = height / 2 - mapScreenY * targetK;
+    const targetCenterY = width <= 768 ? height * 0.31 : height / 2;
+    const ty = targetCenterY - mapScreenY * targetK;
     const nextTransform = zoomIdentity.translate(tx, ty).scale(targetK);
 
     select(canvasRef.current)
@@ -1493,14 +1514,15 @@ export function WorldClimateMap({
       const py = clientY - rect.top;
       const t = transformRef.current;
       const { baseScale, offsetX, offsetY } = viewportRef.current;
+      const touchPad = isCoarsePointer() ? 8 : 0;
 
       for (let i = 0; i < projectedCountryClusters.length; i++) {
         const c = projectedCountryClusters[i];
         const sx = t.x + t.k * (offsetX + c.mx * baseScale);
         const sy = t.y + t.k * (offsetY + c.my * baseScale);
         const isExpanded = Boolean(expandedCountries[c.countryCode]);
-        const halfH = isExpanded ? 11 : 14;
-        const halfW = isExpanded ? 22 : Math.max(15, c.label.length * 4 + 10);
+        const halfH = (isExpanded ? 11 : 14) + touchPad;
+        const halfW = (isExpanded ? 22 : Math.max(15, c.label.length * 4 + 10)) + touchPad;
         if (Math.abs(px - sx) <= halfW && Math.abs(py - sy) <= halfH) {
           return c;
         }
@@ -1510,7 +1532,7 @@ export function WorldClimateMap({
     [expandedCountries, hasCountryClusters, projectedCountryClusters, showWildDots]
   );
 
-  // Hit-test screen-space expanded wild sighting dots (picks closest dot within 9.5px)
+  // Hit-test screen-space expanded wild sighting dots (picks closest dot within 9.5px desktop / 18px touch)
   const hitTestSightingDot = useCallback(
     (clientX: number, clientY: number): ProjectedSightingDot | null => {
       if (!showWildDots || activeSightingDotGroups.length === 0) return null;
@@ -1523,7 +1545,8 @@ export function WorldClimateMap({
       const t = transformRef.current;
       const { baseScale, offsetX, offsetY } = viewportRef.current;
 
-      const maxDistSq = 9.5 * 9.5;
+      const maxDist = isCoarsePointer() ? 18 : 9.5;
+      const maxDistSq = maxDist * maxDist;
       let bestDot: ProjectedSightingDot | null = null;
       let bestDistSq = maxDistSq;
 
@@ -1548,7 +1571,7 @@ export function WorldClimateMap({
 
   const handleMouseMove = useCallback(
     (e: React.MouseEvent<HTMLCanvasElement>) => {
-      if (isDraggingRef.current) return;
+      if (isDraggingRef.current || !supportsFineHover()) return;
 
       const rect = e.currentTarget.getBoundingClientRect();
       const x = e.clientX - rect.left;
@@ -1653,16 +1676,20 @@ export function WorldClimateMap({
     onHoverZoneChange?.(null);
   }, [onHoverZoneChange]);
 
-  const handleMouseDown = useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
+  const handlePointerDown = useCallback((e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!e.isPrimary) return;
     dragStartRef.current = { x: e.clientX, y: e.clientY };
   }, []);
 
   const handleClick = useCallback(
     (e: React.MouseEvent<HTMLCanvasElement>) => {
-      if (dragStartRef.current) {
-        const dx = e.clientX - dragStartRef.current.x;
-        const dy = e.clientY - dragStartRef.current.y;
-        if (dx * dx + dy * dy > 25) return;
+      const start = dragStartRef.current;
+      dragStartRef.current = null;
+      if (start) {
+        const dx = e.clientX - start.x;
+        const dy = e.clientY - start.y;
+        const maxSlopSq = isCoarsePointer() ? 144 : 25;
+        if (dx * dx + dy * dy > maxSlopSq) return;
       }
 
       const hitCluster = hitTestCountryCluster(e.clientX, e.clientY);
@@ -1798,7 +1825,7 @@ export function WorldClimateMap({
         className={`map-canvas ${hoverInfo || hoverCluster || hoverSighting ? 'is-land' : ''}`}
         onMouseMove={handleMouseMove}
         onMouseLeave={handleMouseLeave}
-        onMouseDown={handleMouseDown}
+        onPointerDown={handlePointerDown}
         onClick={handleClick}
         aria-label="Interactive world climate zones and plant suitability map"
       />
