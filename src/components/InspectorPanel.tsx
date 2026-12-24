@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import {
   X,
   Crosshair,
@@ -26,6 +26,7 @@ import {
 import { KOPPEN_BY_CODE, KOPPEN_BY_ID, KOPPEN_GROUPS } from '../data/koppenZones';
 import { ENCYCLOPEDIA_GROUPS } from '../data/floraCatalog';
 import { USDA_BY_ID } from '../data/usdaZones';
+import { useMobileSheetDrag } from '../hooks/useMobileSheetDrag';
 import type { ClimateAtlasDataset, CoverageStats } from '../services/climateGridService';
 import type {
   GlobalPlantSearchResult,
@@ -56,8 +57,10 @@ interface InspectorPanelProps {
   tempUnit: TemperatureUnit;
   coverage: CoverageStats;
   isMobileExpanded?: boolean;
+  onSetMobileExpanded?: (expanded: boolean) => void;
   onToggleMobileExpanded?: () => void;
   onMinimizeMobile?: () => void;
+  onMobileBackToFlora?: () => void;
   onToggleSavePlant: (plant: PlantProfile) => void;
   onClearPlant: () => void;
   onLocatePlantOrigin: (plant: PlantProfile) => void;
@@ -69,34 +72,69 @@ interface InspectorPanelProps {
   onClearZoneFocus: () => void;
 }
 
+interface SheetDragHandlers {
+  onPointerDown: (e: ReactPointerEvent<HTMLElement>) => void;
+  onPointerMove: (e: ReactPointerEvent<HTMLElement>) => void;
+  onPointerUp: (e: ReactPointerEvent<HTMLElement>) => void;
+  onPointerCancel: (e: ReactPointerEvent<HTMLElement>) => void;
+}
+
 function MobileSheetBar({
   isExpanded,
   onToggleExpanded,
   onMinimize,
+  onBack,
+  backLabel = 'Back',
+  dragHandlers,
+  consumeJustDragged,
 }: {
   isExpanded?: boolean;
   onToggleExpanded?: () => void;
   onMinimize?: () => void;
+  onBack?: () => void;
+  backLabel?: string;
+  dragHandlers: SheetDragHandlers;
+  consumeJustDragged: () => boolean;
 }) {
   return (
-    <div className="mobile-sheet-bar">
+    <div className="mobile-sheet-bar" {...dragHandlers}>
+      {onBack && (
+        <button
+          type="button"
+          className="mobile-sheet-bar__back-btn"
+          onClick={() => {
+            if (consumeJustDragged()) return;
+            onBack();
+          }}
+          aria-label={`Go back to ${backLabel}`}
+        >
+          <ArrowLeft size={13} />
+          <span>{backLabel}</span>
+        </button>
+      )}
       <button
         type="button"
         className="mobile-sheet-bar__pill-btn"
-        onClick={onToggleExpanded}
+        onClick={() => {
+          if (consumeJustDragged()) return;
+          onToggleExpanded?.();
+        }}
         aria-label={isExpanded ? 'Switch to half sheet height' : 'Expand details sheet'}
       >
         <span className="mobile-sheet-grab-pill" aria-hidden="true" />
         <span className="mobile-sheet-bar__label">
           {isExpanded ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
-          <span>{isExpanded ? 'Half view' : 'Expand'}</span>
+          <span>{isExpanded ? 'Half' : 'Expand'}</span>
         </span>
       </button>
       {onMinimize && (
         <button
           type="button"
           className="mobile-sheet-bar__map-btn"
-          onClick={onMinimize}
+          onClick={() => {
+            if (consumeJustDragged()) return;
+            onMinimize();
+          }}
           aria-label="Hide details and view map"
         >
           <MapIcon size={12} />
@@ -174,8 +212,10 @@ export function InspectorPanel({
   tempUnit,
   coverage,
   isMobileExpanded = false,
+  onSetMobileExpanded,
   onToggleMobileExpanded,
   onMinimizeMobile,
+  onMobileBackToFlora,
   onToggleSavePlant,
   onClearPlant,
   onLocatePlantOrigin,
@@ -186,6 +226,17 @@ export function InspectorPanel({
   onBrowseTaxonRelatives,
   onClearZoneFocus,
 }: InspectorPanelProps) {
+  const handleSheetMinimize = useCallback(() => {
+    onMinimizeMobile?.();
+  }, [onMinimizeMobile]);
+
+  const { sheetDragStyle, dragHandlers, consumeJustDragged } = useMobileSheetDrag({
+    canExpand: true,
+    isExpanded: isMobileExpanded,
+    onMinimize: handleSheetMinimize,
+    onSetExpanded: onSetMobileExpanded,
+  });
+
   const panelClassName = `inspector-panel ${isMobileExpanded ? 'is-mobile-expanded' : ''}`;
 
   // =========================================================================
@@ -195,6 +246,7 @@ export function InspectorPanel({
     return (
       <aside
         className={panelClassName}
+        style={sheetDragStyle}
         id="plant-inspector-loading"
         aria-label={`Loading ${loadingGlobalPlant.commonName}`}
       >
@@ -202,6 +254,10 @@ export function InspectorPanel({
           isExpanded={isMobileExpanded}
           onToggleExpanded={onToggleMobileExpanded}
           onMinimize={onMinimizeMobile}
+          onBack={onMobileBackToFlora}
+          backLabel="Flora"
+          dragHandlers={dragHandlers}
+          consumeJustDragged={consumeJustDragged}
         />
         <div className="inspector-header">
           <div className="inspector-header__title-wrap">
@@ -264,6 +320,7 @@ export function InspectorPanel({
     return (
       <aside
         className={panelClassName}
+        style={sheetDragStyle}
         id="plant-inspector"
         aria-label={`${selectedPlant.commonName} encyclopedia profile`}
       >
@@ -271,6 +328,10 @@ export function InspectorPanel({
           isExpanded={isMobileExpanded}
           onToggleExpanded={onToggleMobileExpanded}
           onMinimize={onMinimizeMobile}
+          onBack={onMobileBackToFlora}
+          backLabel="Flora"
+          dragHandlers={dragHandlers}
+          consumeJustDragged={consumeJustDragged}
         />
         <div className="inspector-header">
           <div className="inspector-header__title-wrap">
@@ -674,6 +735,7 @@ export function InspectorPanel({
     return (
       <aside
         className={panelClassName}
+        style={sheetDragStyle}
         id="location-inspector"
         aria-label="Selected location climate details and matching flora"
       >
@@ -681,6 +743,8 @@ export function InspectorPanel({
           isExpanded={isMobileExpanded}
           onToggleExpanded={onToggleMobileExpanded}
           onMinimize={onMinimizeMobile}
+          dragHandlers={dragHandlers}
+          consumeJustDragged={consumeJustDragged}
         />
         <div className="inspector-header">
           <div className="inspector-header__title-wrap">
@@ -861,11 +925,18 @@ export function InspectorPanel({
       const group = KOPPEN_GROUPS[zone.group];
 
       return (
-        <aside className={panelClassName} id="zone-inspector" aria-label="Climate zone monograph">
+        <aside
+          className={panelClassName}
+          style={sheetDragStyle}
+          id="zone-inspector"
+          aria-label="Climate zone monograph"
+        >
           <MobileSheetBar
             isExpanded={isMobileExpanded}
             onToggleExpanded={onToggleMobileExpanded}
             onMinimize={onMinimizeMobile}
+            dragHandlers={dragHandlers}
+            consumeJustDragged={consumeJustDragged}
           />
           <div className="inspector-header">
             <div className="inspector-header__title-wrap">
@@ -950,11 +1021,18 @@ export function InspectorPanel({
     const pct = coverage.usda[String(usda.id)] ?? 0;
 
     return (
-      <aside className={panelClassName} id="zone-inspector" aria-label="USDA hardiness zone monograph">
+      <aside
+        className={panelClassName}
+        style={sheetDragStyle}
+        id="zone-inspector"
+        aria-label="USDA hardiness zone monograph"
+      >
         <MobileSheetBar
           isExpanded={isMobileExpanded}
           onToggleExpanded={onToggleMobileExpanded}
           onMinimize={onMinimizeMobile}
+          dragHandlers={dragHandlers}
+          consumeJustDragged={consumeJustDragged}
         />
         <div className="inspector-header">
           <div className="inspector-header__title-wrap">

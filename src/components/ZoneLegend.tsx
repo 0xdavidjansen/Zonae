@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ArrowRight,
@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { KOPPEN_BY_ID, KOPPEN_GROUPS, KOPPEN_GROUP_ORDER, KOPPEN_ZONES } from '../data/koppenZones';
 import { USDA_BY_ID, USDA_ZONES } from '../data/usdaZones';
+import { useMobileSheetDrag } from '../hooks/useMobileSheetDrag';
 import type { ClimateAtlasDataset, CoverageStats } from '../services/climateGridService';
 import {
   PLANTAE_ROOT_TAXON,
@@ -195,13 +196,23 @@ export function ZoneLegend({
   const hoverTimerRef = useRef<number | null>(null);
   const hoverPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
 
-  const clearThumbPreview = () => {
+  const clearThumbPreview = useCallback(() => {
     if (hoverTimerRef.current !== null) {
       window.clearTimeout(hoverTimerRef.current);
       hoverTimerRef.current = null;
     }
     setHoverPreview(null);
-  };
+  }, []);
+
+  const handleSheetMinimize = useCallback(() => {
+    clearThumbPreview();
+    onCollapsedChange(true);
+  }, [clearThumbPreview, onCollapsedChange]);
+
+  const { sheetDragStyle, dragHandlers, consumeJustDragged } = useMobileSheetDrag({
+    canExpand: false,
+    onMinimize: handleSheetMinimize,
+  });
 
   useEffect(() => {
     return () => {
@@ -542,20 +553,25 @@ export function ZoneLegend({
   }
 
   return (
-    <aside className="legend-drawer" aria-label="Global flora encyclopedia and climate zone filters">
+    <aside
+      className="legend-drawer"
+      style={sheetDragStyle}
+      aria-label="Global flora encyclopedia and climate zone filters"
+    >
       <button
         type="button"
         className="mobile-sheet-grab"
+        {...dragHandlers}
         onClick={() => {
-          clearThumbPreview();
-          onCollapsedChange(true);
+          if (consumeJustDragged()) return;
+          handleSheetMinimize();
         }}
-        aria-label="Close drawer and return to map"
+        aria-label="Drag down or tap to close drawer and return to map"
       >
         <span className="mobile-sheet-grab-pill" aria-hidden="true" />
       </button>
       {/* Top Drawer Tabs: Flora | Zones */}
-      <div className="drawer-top">
+      <div className="drawer-top" {...dragHandlers}>
         <div className="drawer-tabs" role="tablist" aria-label="Explorer sections">
           <button
             type="button"
@@ -563,7 +579,10 @@ export function ZoneLegend({
             id="drawer-tab-plants"
             aria-selected={activeTab === 'plants'}
             className={`drawer-tab ${activeTab === 'plants' ? 'is-active' : ''}`}
-            onClick={() => onTabChange('plants')}
+            onClick={() => {
+              if (consumeJustDragged()) return;
+              onTabChange('plants');
+            }}
           >
             <Sprout size={14} />
             <span>Flora</span>
@@ -579,7 +598,10 @@ export function ZoneLegend({
             id="drawer-tab-zones"
             aria-selected={activeTab === 'zones'}
             className={`drawer-tab ${activeTab === 'zones' ? 'is-active' : ''}`}
-            onClick={() => onTabChange('zones')}
+            onClick={() => {
+              if (consumeJustDragged()) return;
+              onTabChange('zones');
+            }}
           >
             <Layers size={14} />
             <span>Zones</span>
@@ -596,8 +618,8 @@ export function ZoneLegend({
           id="legend-collapse-btn"
           className="icon-ghost-btn"
           onClick={() => {
-            clearThumbPreview();
-            onCollapsedChange(true);
+            if (consumeJustDragged()) return;
+            handleSheetMinimize();
           }}
           title="Hide sidebar"
           aria-label="Hide sidebar"

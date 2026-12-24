@@ -470,6 +470,15 @@ export function App() {
     setIsMobileInspectorExpanded(false);
   }, [isMobileInspectorOpen]);
 
+  const handleMobileBackToFlora = useCallback(() => {
+    if (loadingGlobalPlant) {
+      clearPlantSelection();
+    }
+    setLeftTab('plants');
+    setIsDrawerCollapsed(false);
+    setIsMobileInspectorOpen(false);
+  }, [clearPlantSelection, loadingGlobalPlant]);
+
   const highlightedZoneIds = useMemo<Set<number> | null>(() => {
     if (selectedPlant && selectedPlant.preferredKoppenCodes.length > 0) return null;
     if (selectedZoneIds.length > 0) {
@@ -602,8 +611,10 @@ export function App() {
                 tempUnit={tempUnit}
                 coverage={dataset.coverage}
                 isMobileExpanded={isMobileInspectorExpanded}
+                onSetMobileExpanded={setIsMobileInspectorExpanded}
                 onToggleMobileExpanded={() => setIsMobileInspectorExpanded((v) => !v)}
                 onMinimizeMobile={() => setIsMobileInspectorOpen(false)}
+                onMobileBackToFlora={handleMobileBackToFlora}
                 onToggleSavePlant={handleToggleSaveProfile}
                 onClearPlant={clearPlantSelection}
                 onLocatePlantOrigin={handleLocatePlantOrigin}
